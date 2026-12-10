@@ -4,6 +4,14 @@
 
 ---
 
+## 版本升级规则
+
+每个改变 CLI 用户可见行为的 PR 都要同步升级版本。向后兼容的修复用 `make bump-patch`，向后兼容的新功能用 `make bump-minor`。破坏性变更在 `0.x` 阶段用 `make bump-minor`，从 `1.0.0` 起用 `make bump-major`。纯文档或纯内部变更可沿用当前版本。
+
+在干净的工作树运行对应命令，确认 `Cargo.toml`、`Cargo.lock` 和 `README.md` 的版本徽章已同步。构建后运行 `yunxiao --version` 核对新版本。
+
+---
+
 ## Git 提交规则
 
 **当 AI 助手完成功能、修复 Bug 或工作项时，必须自动提交代码。**
