@@ -838,11 +838,14 @@ yunxiao codeup mr labels attach --repo-id <REPO_ID> --mr-id <MR_ID> --label-id <
 
 ---
 
-## 查看合并请求变更文件树
+## 查看合并请求版本和变更文件树
 
 ```bash
+yunxiao codeup mr patchsets --repo-id <REPO_ID> --mr-id <MR_ID> --org-id <ORG_ID> --output json
 yunxiao codeup mr tree --repo-id <REPO_ID> --mr-id <MR_ID> --from-patchset <BASE_PATCHSET_ID> --to-patchset <HEAD_PATCHSET_ID> --org-id <ORG_ID>
 ```
+
+`--mr-id` 传仓库内的 MR 编号（`localId`）。从 `mr patchsets` 读取版本的 `patchSetBizId`。对比的起点通常是 `MERGE_TARGET`，终点通常是 `MERGE_SOURCE`。
 
 ---
 
@@ -851,9 +854,16 @@ yunxiao codeup mr tree --repo-id <REPO_ID> --mr-id <MR_ID> --from-patchset <BASE
 ```bash
 yunxiao codeup mr comments list --repo-id <REPO_ID> --mr-id <MR_ID> --org-id <ORG_ID>
 yunxiao codeup mr comments create --repo-id <REPO_ID> --mr-id <MR_ID> --content <CONTENT> --org-id <ORG_ID>
+yunxiao codeup mr comments create --repo-id <REPO_ID> --mr-id <MR_ID> --org-id <ORG_ID> \
+  --content <CONTENT> --file-path /docs/guide.md --line-number 1 \
+  --from-patchset <BASE_PATCHSET_ID> --to-patchset <HEAD_PATCHSET_ID> --patchset-id <HEAD_PATCHSET_ID>
 yunxiao codeup mr comments update --repo-id <REPO_ID> --mr-id <MR_ID> --comment-id <COMMENT_ID> --content <CONTENT> --resolved true --org-id <ORG_ID>
 yunxiao codeup mr comments delete --repo-id <REPO_ID> --mr-id <MR_ID> --comment-id <COMMENT_ID> --org-id <ORG_ID>
 ```
+
+普通评论默认关联 `versionNo` 最大的 `MERGE_SOURCE` 版本，也可通过 `--patchset-id` 指定版本。行内评论须同时提供文件路径、正整数行号、对比起点和终点版本 ID，以及 `--patchset-id`。`--patchset-id` 取所评论一侧的版本 ID，新增行取 `--to-patchset`，删除行取 `--from-patchset`。
+
+`comments create` 发布未解决的评论。成功响应的 `comment_biz_id` 可传给 `comments update` 或 `comments delete`。多行正文可通过 `--content "$(cat comment.md)"` 作为一个参数传入。
 
 `comments update` 的 `--content` 和 `--resolved` 至少传入一个。
 

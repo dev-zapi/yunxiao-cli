@@ -6,6 +6,7 @@
 use clap::{Args, Subcommand};
 use serde_json::json;
 use std::io::{IsTerminal, Write};
+use std::num::NonZeroU32;
 
 use crate::client::ApiClient;
 use crate::config;
@@ -890,7 +891,7 @@ pub struct MrCommentsListArgs {
     /// Repository ID. Get via: yunxiao codeup repos list
     #[arg(long)]
     pub repo_id: String,
-    /// Merge request ID. Get via: yunxiao codeup mr list --repo-id <REPO_ID>
+    /// Merge request number (localId within the repository).
     #[arg(long)]
     pub mr_id: String,
 }
@@ -901,12 +902,27 @@ pub struct MrCommentsCreateArgs {
     /// Repository ID. Get via: yunxiao codeup repos list
     #[arg(long)]
     pub repo_id: String,
-    /// Merge request ID. Get via: yunxiao codeup mr list --repo-id <REPO_ID>
+    /// Merge request number (localId within the repository).
     #[arg(long)]
     pub mr_id: String,
     /// Comment content.
     #[arg(long)]
     pub content: String,
+    /// Associated patchset business ID. Global comments default to the latest source patchset.
+    #[arg(long)]
+    pub patchset_id: Option<String>,
+    /// File path for an inline comment. Also provide the line and all three patchset IDs.
+    #[arg(long)]
+    pub file_path: Option<String>,
+    /// Positive file line number for an inline comment.
+    #[arg(long)]
+    pub line_number: Option<NonZeroU32>,
+    /// Base patchset business ID for the inline comparison.
+    #[arg(long = "from-patchset")]
+    pub from_patchset_id: Option<String>,
+    /// Head patchset business ID for the inline comparison.
+    #[arg(long = "to-patchset")]
+    pub to_patchset_id: Option<String>,
 }
 
 /// Arguments for `codeup mr comments update`.
@@ -951,7 +967,7 @@ pub struct MrPatchsetsArgs {
     /// Repository ID. Get via: yunxiao codeup repos list
     #[arg(long)]
     pub repo_id: String,
-    /// Merge request ID. Get via: yunxiao codeup mr list --repo-id <REPO_ID>
+    /// Merge request number (localId within the repository).
     #[arg(long)]
     pub mr_id: String,
 }
@@ -1115,6 +1131,56 @@ fn build_mr_labels_attach_body(l: &MrLabelsAttachArgs) -> Result<serde_json::Val
     }))
 }
 
+fn build_mr_comment_create_body(c: &MrCommentsCreateArgs) -> Result<serde_json::Value> {
+    require_non_empty_text(&c.content, "--content")?;
+    if c.content.chars().count() > 65_535 {
+        return Err(crate::error::CliError::Config(
+            "--content cannot exceed 65535 characters".into(),
+        ));
+    }
+    let mut body = json!({
+        "comment_type": "GLOBAL_COMMENT",
+        "content": c.content,
+        "draft": false,
+        "resolved": false,
+    });
+    if let Some(patchset_id) = &c.patchset_id {
+        require_non_empty_text(patchset_id, "--patchset-id")?;
+        body["patchset_biz_id"] = json!(patchset_id);
+    }
+
+    match (
+        c.file_path.as_deref(),
+        c.line_number,
+        c.from_patchset_id.as_deref(),
+        c.to_patchset_id.as_deref(),
+        c.patchset_id.as_deref(),
+    ) {
+        (None, None, None, None, _) => {}
+        (Some(file), Some(line), Some(from), Some(to), Some(patchset)) => {
+            require_non_empty_text(file, "--file-path")?;
+            require_non_empty_text(from, "--from-patchset")?;
+            require_non_empty_text(to, "--to-patchset")?;
+            if patchset != from && patchset != to {
+                return Err(crate::error::CliError::Config(
+                    "--patchset-id must match --from-patchset or --to-patchset".into(),
+                ));
+            }
+            body["comment_type"] = json!("INLINE_COMMENT");
+            body["file_path"] = json!(file);
+            body["line_number"] = json!(line);
+            body["from_patchset_biz_id"] = json!(from);
+            body["to_patchset_biz_id"] = json!(to);
+        }
+        _ => {
+            return Err(crate::error::CliError::Config(
+                "Inline comments require --file-path, --line-number, --from-patchset, --to-patchset, and --patchset-id".into(),
+            ));
+        }
+    }
+    Ok(body)
+}
+
 fn build_mr_comment_update_body(c: &MrCommentsUpdateArgs) -> Result<serde_json::Value> {
     let mut body = json!({});
     if let Some(ref content) = c.content {
@@ -1184,6 +1250,27 @@ fn encode_path_segment(value: &str) -> String {
     } else {
         value.to_string()
     }
+}
+
+fn mr_path(oid: &str, repo_id: &str, mr_id: &str) -> String {
+    let repo_id = encode_path_segment(repo_id);
+    format!("/oapi/v1/codeup/organizations/{oid}/repositories/{repo_id}/changeRequests/{mr_id}")
+}
+
+async fn list_mr_patchsets(client: &ApiClient, path: &str) -> Result<serde_json::Value> {
+    client.get(&format!("{path}/diffs/patches"), &[]).await
+}
+
+fn latest_source_patchset_id(patchsets: &serde_json::Value) -> Option<&str> {
+    let latest = patchsets
+        .as_array()?
+        .iter()
+        .filter(|patchset| patchset["relatedMergeItemType"] == "MERGE_SOURCE")
+        .max_by_key(|patchset| patchset["versionNo"].as_u64())?;
+    latest["versionNo"].as_u64()?;
+    latest["patchSetBizId"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
 }
 
 /// Build the request body for `codeup repos update`.
@@ -2097,29 +2184,26 @@ async fn exec_mr(
         }
         MrCmds::Comments(c) => match &c.command {
             MrCommentsCmds::List(l) => {
+                let path = mr_path(oid, &l.repo_id, &l.mr_id);
                 let data = client
-                    .get(
-                        &format!(
-                            "/oapi/v1/codeup/organizations/{oid}/repositories/{}/changeRequests/{}/comments",
-                            encode_path_segment(&l.repo_id),
-                            l.mr_id
-                        ),
-                        &[],
-                    )
+                    .post(&format!("{path}/comments/list"), &json!({}))
                     .await?;
                 output::print_output(&data, format)?;
             }
             MrCommentsCmds::Create(cr) => {
-                let body = json!({"content": cr.content});
+                let mut body = build_mr_comment_create_body(cr)?;
+                let path = mr_path(oid, &cr.repo_id, &cr.mr_id);
+                if cr.patchset_id.is_none() {
+                    let patchsets = list_mr_patchsets(client, &path).await?;
+                    let patchset_id = latest_source_patchset_id(&patchsets).ok_or_else(|| {
+                        crate::error::CliError::Config(
+                            "Could not find the latest source patchset. Use --patchset-id to specify a patchset business ID.".into(),
+                        )
+                    })?;
+                    body["patchset_biz_id"] = json!(patchset_id);
+                }
                 let data = client
-                    .post(
-                        &format!(
-                            "/oapi/v1/codeup/organizations/{oid}/repositories/{}/changeRequests/{}/comments",
-                            encode_path_segment(&cr.repo_id),
-                            cr.mr_id
-                        ),
-                        &body,
-                    )
+                    .post_requiring_id(&format!("{path}/comments"), &body, "comment_biz_id")
                     .await?;
                 output::print_output(&data, format)?;
             }
@@ -2154,16 +2238,8 @@ async fn exec_mr(
             }
         },
         MrCmds::Patchsets(p) => {
-            let data = client
-                .get(
-                    &format!(
-                        "/oapi/v1/codeup/organizations/{oid}/repositories/{}/changeRequests/{}/patchsets",
-                        encode_path_segment(&p.repo_id),
-                        p.mr_id
-                    ),
-                    &[],
-                )
-                .await?;
+            let path = mr_path(oid, &p.repo_id, &p.mr_id);
+            let data = list_mr_patchsets(client, &path).await?;
             output::print_output(&data, format)?;
         }
     }
