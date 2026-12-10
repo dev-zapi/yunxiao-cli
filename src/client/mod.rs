@@ -156,20 +156,35 @@ impl ApiClient {
 
     /// Perform a POST request with a JSON body.
     pub async fn post(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
-        let url = format!("{}{}", self.base_url, path);
-        debug!("POST {}", url);
-        debug!("Request body: {}", body);
-
-        let body_str = body.to_string();
-        let resp = self
-            .http
-            .post(&url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body_str)
-            .send()
-            .await?;
-
+        let resp = self.send_post(path, body).await?;
         self.handle_response(resp).await
+    }
+
+    /// Perform a POST and require a nonempty resource ID in its JSON response.
+    pub(crate) async fn post_requiring_id(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+        id_field: &str,
+    ) -> Result<serde_json::Value> {
+        let resp = self.send_post(path, body).await?;
+        let status = resp.status();
+        let url = resp.url().to_string();
+        let data = self.handle_response(resp).await?;
+
+        if data["success"] == false {
+            return Err(CliError::ApiResponse(ApiError::from_response(
+                &data.to_string(),
+                status.as_u16(),
+                &url,
+            )));
+        }
+        if !matches!(data[id_field].as_str(), Some(id) if !id.trim().is_empty()) {
+            return Err(CliError::Api(format!(
+                "HTTP {status} from {url}: response did not confirm creation with {id_field}"
+            )));
+        }
+        Ok(data)
     }
 
     /// Perform a PUT request with a JSON body.
@@ -227,6 +242,11 @@ impl ApiClient {
         path: &str,
         body: &serde_json::Value,
     ) -> Result<ApiResponse> {
+        let resp = self.send_post(path, body).await?;
+        self.handle_response_with_headers(resp).await
+    }
+
+    async fn send_post(&self, path: &str, body: &serde_json::Value) -> Result<Response> {
         let url = format!("{}{}", self.base_url, path);
         debug!("POST {}", url);
         debug!("Request body: {}", body);
@@ -240,7 +260,7 @@ impl ApiClient {
             .send()
             .await?;
 
-        self.handle_response_with_headers(resp).await
+        Ok(resp)
     }
 
     /// Handle response and return both headers and body.
