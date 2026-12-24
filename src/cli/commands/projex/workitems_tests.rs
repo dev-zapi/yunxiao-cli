@@ -627,30 +627,35 @@ fn minimal_update_args(description_format: DescriptionFormat) -> WiUpdateArgs {
 fn workitem_type_cannot_be_set_through_dynamic_fields() {
     let fields = vec![("workitemType".to_string(), "type-task".to_string())];
     let error = validate_dynamic_field_overrides(&fields, &HashSet::new()).unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("cannot change a work item's type"));
+    assert!(error.to_string().contains(
+        "To switch to another type of the same category, run: yunxiao projex workitems convert"
+    ));
 }
 
 #[test]
 fn update_type_id_must_name_the_current_type() {
     let detail = json!({"workitemType": {"id": "type-req", "name": "产品类需求"}});
-    ensure_update_type_is_current(&detail, "work-1", "type-req").unwrap();
+    ensure_update_type_is_current(&detail, "space-1", "work-1", "type-req").unwrap();
 
-    let error = ensure_update_type_is_current(&detail, "work-1", "type-task").unwrap_err();
+    let error =
+        ensure_update_type_is_current(&detail, "space-1", "work-1", "type-tech").unwrap_err();
     let message = error.to_string();
     assert!(message.contains("update cannot change the type of work item 'work-1'"));
     assert!(message.contains("产品类需求 (type-req)"));
-    assert!(message.contains("--type-id names type-task"));
-    assert!(message.contains("web UI"));
+    assert!(message.contains("--type-id names type-tech"));
+    assert!(message.contains(
+        "yunxiao projex workitems convert --space-id space-1 --workitem-id work-1 --type-id type-tech"
+    ));
 }
 
 #[test]
 fn update_treats_a_missing_current_type_as_a_mismatch() {
     let detail = json!({"workitemType": null});
-    let error = ensure_update_type_is_current(&detail, "work-1", "type-req").unwrap_err();
-    let message = error.to_string();
-    assert!(message.contains("current type: <unknown> (<unknown>)"));
+    let error =
+        ensure_update_type_is_current(&detail, "space-1", "work-1", "type-req").unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("current type: <unknown> (<unknown>)"));
 }
 
 #[test]
@@ -790,9 +795,9 @@ async fn update_rejects_the_workitem_type_field_before_any_request() {
     let client = ApiClient::new("token", &server.url(), 5).unwrap();
     let error = update_workitem(&args, &client, "org-1").await.unwrap_err();
 
-    assert!(error
-        .to_string()
-        .contains("cannot change a work item's type"));
+    assert!(error.to_string().contains(
+        "To switch to another type of the same category, run: yunxiao projex workitems convert"
+    ));
     read.assert_async().await;
     write.assert_async().await;
 }
@@ -1078,4 +1083,606 @@ fn build_get_by_serial_number_body_includes_serial_number_condition_and_space_id
     assert!(conditions.contains("\"fieldIdentifier\":\"serialNumber\""));
     assert!(conditions.contains("\"operator\":\"CONTAINS\""));
     assert!(conditions.contains("MMCL-1162"));
+}
+
+const CONVERT_CURRENT_TYPE: &str = "产品类需求";
+const CONVERT_TARGET_TYPE: &str = "技术类需求";
+
+/// IDs and paths for a `convert` run. IDs are unique per run so the field-config cache cannot
+/// carry a response between runs.
+struct ConvertFixture {
+    org_id: String,
+    space_id: String,
+    base: String,
+    item_path: String,
+    current: String,
+    target: String,
+    task: String,
+    disabled: String,
+}
+
+impl ConvertFixture {
+    fn new() -> Self {
+        let suffix = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+        let org_id = format!("org-{suffix}");
+        let base = format!("/oapi/v1/projex/organizations/{org_id}");
+        Self {
+            org_id,
+            space_id: format!("space-{suffix}"),
+            item_path: format!("{base}/workitems/work-1"),
+            base,
+            current: format!("type-product-{suffix}"),
+            target: format!("type-tech-{suffix}"),
+            task: format!("type-task-{suffix}"),
+            disabled: format!("type-biz-{suffix}"),
+        }
+    }
+
+    fn detail(
+        &self,
+        type_id: &str,
+        type_name: &str,
+        status_id: &str,
+        status_name: &str,
+    ) -> serde_json::Value {
+        json!({
+            "id": "work-1",
+            "serialNumber": "MMCL-1653",
+            "categoryId": "Req",
+            "workitemType": {"id": type_id, "name": type_name},
+            "status": {"id": status_id, "name": status_name},
+            "parentId": "parent-1",
+            "space": {"id": self.space_id, "name": "MMCL"}
+        })
+    }
+
+    fn args(&self, target: &str) -> WiConvertArgs {
+        WiConvertArgs {
+            space_id: self.space_id.clone(),
+            workitem_id: "work-1".into(),
+            type_id: target.into(),
+        }
+    }
+
+    fn types_path(&self) -> String {
+        format!("{}/projects/{}/workitemTypes", self.base, self.space_id)
+    }
+
+    fn listed_types(&self) -> serde_json::Value {
+        json!([
+            {"id": self.current, "name": CONVERT_CURRENT_TYPE, "categoryId": "Req"},
+            {"id": self.target, "name": CONVERT_TARGET_TYPE, "categoryId": "Req"}
+        ])
+    }
+
+    fn org_types(&self) -> serde_json::Value {
+        json!([
+            {"id": self.current, "name": CONVERT_CURRENT_TYPE, "categoryId": "Req"},
+            {"id": self.target, "name": CONVERT_TARGET_TYPE, "categoryId": "Req"},
+            {"id": self.disabled, "name": "业务类需求", "categoryId": "Req"},
+            {"id": self.task, "name": "任务", "categoryId": "Task"}
+        ])
+    }
+
+    async fn mock_item(&self, server: &mut Server, detail: serde_json::Value) -> mockito::Mock {
+        server
+            .mock("GET", self.item_path.as_str())
+            .with_body(detail.to_string())
+            .expect(1)
+            .create_async()
+            .await
+    }
+
+    async fn mock_space_types(
+        &self,
+        server: &mut Server,
+        types: serde_json::Value,
+    ) -> mockito::Mock {
+        server
+            .mock("GET", self.types_path().as_str())
+            .match_query(Matcher::Exact("category=Req".into()))
+            .with_body(types.to_string())
+            .expect(1)
+            .create_async()
+            .await
+    }
+
+    async fn mock_org_types(&self, server: &mut Server, types: serde_json::Value) -> mockito::Mock {
+        server
+            .mock("GET", format!("{}/workitemTypes", self.base).as_str())
+            .with_body(types.to_string())
+            .expect(1)
+            .create_async()
+            .await
+    }
+
+    async fn mock_target_workflow(&self, server: &mut Server, body: &str) -> mockito::Mock {
+        server
+            .mock(
+                "GET",
+                format!(
+                    "{}/projects/{}/workitemTypes/{}/workflows",
+                    self.base, self.space_id, self.target
+                )
+                .as_str(),
+            )
+            .with_body(body)
+            .expect(1)
+            .create_async()
+            .await
+    }
+
+    async fn mock_target_fields(&self, server: &mut Server, body: &str) -> mockito::Mock {
+        server
+            .mock(
+                "GET",
+                format!(
+                    "{}/projects/{}/workitemTypes/{}/fields",
+                    self.base, self.space_id, self.target
+                )
+                .as_str(),
+            )
+            .with_body(body)
+            .expect(1)
+            .create_async()
+            .await
+    }
+
+    async fn mock_write(&self, server: &mut Server) -> mockito::Mock {
+        server
+            .mock("PUT", self.item_path.as_str())
+            .match_body(Matcher::Json(json!({"workitemType": self.target})))
+            .with_status(204)
+            .expect(1)
+            .create_async()
+            .await
+    }
+
+    async fn mock_no_write(server: &mut Server) -> mockito::Mock {
+        server
+            .mock("PUT", Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await
+    }
+}
+
+#[tokio::test]
+async fn convert_switches_to_another_type_of_the_same_category_and_reads_it_back() {
+    let fixture = ConvertFixture::new();
+    let mut server = Server::new_async().await;
+    let before = fixture
+        .mock_item(
+            &mut server,
+            fixture.detail(&fixture.current, CONVERT_CURRENT_TYPE, "100005", "待处理"),
+        )
+        .await;
+    let types = fixture
+        .mock_space_types(&mut server, fixture.listed_types())
+        .await;
+    let workflow = fixture
+        .mock_target_workflow(
+            &mut server,
+            r#"{"name": "默认需求工作流", "statuses": [{"id": "100005", "name": "待处理"}, {"id": "100010", "name": "处理中"}]}"#,
+        )
+        .await;
+    let fields = fixture.mock_target_fields(&mut server, "[]").await;
+    let write = fixture.mock_write(&mut server).await;
+    let after = fixture
+        .mock_item(
+            &mut server,
+            fixture.detail(&fixture.target, CONVERT_TARGET_TYPE, "100005", "待处理"),
+        )
+        .await;
+
+    let client = ApiClient::new("token", &server.url(), 5).unwrap();
+    let result = convert_workitem(&fixture.args(&fixture.target), &client, &fixture.org_id)
+        .await
+        .unwrap();
+
+    assert_eq!(result["workitemType"]["name"], CONVERT_TARGET_TYPE);
+    before.assert_async().await;
+    types.assert_async().await;
+    workflow.assert_async().await;
+    fields.assert_async().await;
+    write.assert_async().await;
+    after.assert_async().await;
+}
+
+#[tokio::test]
+async fn convert_rejects_a_type_of_another_category_without_writing() {
+    let fixture = ConvertFixture::new();
+    let mut server = Server::new_async().await;
+    let item = fixture
+        .mock_item(
+            &mut server,
+            fixture.detail(&fixture.current, CONVERT_CURRENT_TYPE, "100005", "待处理"),
+        )
+        .await;
+    let types = fixture
+        .mock_space_types(
+            &mut server,
+            json!([{"id": fixture.current, "name": CONVERT_CURRENT_TYPE, "categoryId": "Req"}]),
+        )
+        .await;
+    let org_types = fixture
+        .mock_org_types(&mut server, fixture.org_types())
+        .await;
+    let write = ConvertFixture::mock_no_write(&mut server).await;
+
+    let client = ApiClient::new("token", &server.url(), 5).unwrap();
+    let error = convert_workitem(&fixture.args(&fixture.task), &client, &fixture.org_id)
+        .await
+        .unwrap_err();
+
+    let message = error.to_string();
+    assert!(message.contains("convert only switches between types of the same category"));
+    assert!(message.contains(&format!(
+        "from type '{CONVERT_CURRENT_TYPE}' (category Req) to type '任务' ({})",
+        fixture.task
+    )));
+    assert!(message.contains("would stay in the Req lists"));
+    item.assert_async().await;
+    types.assert_async().await;
+    org_types.assert_async().await;
+    write.assert_async().await;
+}
+
+#[tokio::test]
+async fn convert_rejects_a_same_category_type_the_space_has_not_enabled() {
+    let fixture = ConvertFixture::new();
+    let mut server = Server::new_async().await;
+    let item = fixture
+        .mock_item(
+            &mut server,
+            fixture.detail(&fixture.current, CONVERT_CURRENT_TYPE, "100005", "待处理"),
+        )
+        .await;
+    let types = fixture
+        .mock_space_types(
+            &mut server,
+            json!([{"id": fixture.current, "name": CONVERT_CURRENT_TYPE, "categoryId": "Req"}]),
+        )
+        .await;
+    let org_types = fixture
+        .mock_org_types(&mut server, fixture.org_types())
+        .await;
+    let write = ConvertFixture::mock_no_write(&mut server).await;
+
+    let client = ApiClient::new("token", &server.url(), 5).unwrap();
+    let error = convert_workitem(&fixture.args(&fixture.disabled), &client, &fixture.org_id)
+        .await
+        .unwrap_err();
+
+    let message = error.to_string();
+    assert!(message.contains("is a Req type but is not enabled in this space"));
+    assert!(message.contains("Enabled Req types: 产品类需求"));
+    item.assert_async().await;
+    types.assert_async().await;
+    org_types.assert_async().await;
+    write.assert_async().await;
+}
+
+#[tokio::test]
+async fn convert_rejects_an_unknown_type_id() {
+    let fixture = ConvertFixture::new();
+    let mut server = Server::new_async().await;
+    let item = fixture
+        .mock_item(
+            &mut server,
+            fixture.detail(&fixture.current, CONVERT_CURRENT_TYPE, "100005", "待处理"),
+        )
+        .await;
+    let types = fixture
+        .mock_space_types(
+            &mut server,
+            json!([{"id": fixture.current, "name": CONVERT_CURRENT_TYPE, "categoryId": "Req"}]),
+        )
+        .await;
+    let org_types = fixture
+        .mock_org_types(
+            &mut server,
+            json!([{"id": fixture.current, "categoryId": "Req"}]),
+        )
+        .await;
+    let write = ConvertFixture::mock_no_write(&mut server).await;
+
+    let client = ApiClient::new("token", &server.url(), 5).unwrap();
+    let error = convert_workitem(&fixture.args("type-missing"), &client, &fixture.org_id)
+        .await
+        .unwrap_err();
+
+    assert!(error
+        .to_string()
+        .contains("Unknown work-item type ID 'type-missing'"));
+    item.assert_async().await;
+    types.assert_async().await;
+    org_types.assert_async().await;
+    write.assert_async().await;
+}
+
+#[tokio::test]
+async fn convert_rejects_a_status_outside_the_target_workflow() {
+    let fixture = ConvertFixture::new();
+    let mut server = Server::new_async().await;
+    let item = fixture
+        .mock_item(
+            &mut server,
+            fixture.detail(&fixture.current, CONVERT_CURRENT_TYPE, "156603", "设计中"),
+        )
+        .await;
+    let types = fixture
+        .mock_space_types(&mut server, fixture.listed_types())
+        .await;
+    let workflow = fixture
+        .mock_target_workflow(
+            &mut server,
+            r#"{"name": "默认需求工作流", "statuses": [{"id": "100005", "name": "待处理"}, {"id": "100010", "name": "处理中"}]}"#,
+        )
+        .await;
+    // The target's field configuration is not read once the status check fails.
+    let fields = server
+        .mock(
+            "GET",
+            format!(
+                "{}/projects/{}/workitemTypes/{}/fields",
+                fixture.base, fixture.space_id, fixture.target
+            )
+            .as_str(),
+        )
+        .expect(0)
+        .create_async()
+        .await;
+    let write = ConvertFixture::mock_no_write(&mut server).await;
+
+    let client = ApiClient::new("token", &server.url(), 5).unwrap();
+    let error = convert_workitem(&fixture.args(&fixture.target), &client, &fixture.org_id)
+        .await
+        .unwrap_err();
+
+    let message = error.to_string();
+    assert!(message.contains("is in status '设计中' (156603)"));
+    assert!(message.contains("Move it to one of these statuses first, then convert again: 待处理 (100005), 处理中 (100010)"));
+    item.assert_async().await;
+    types.assert_async().await;
+    workflow.assert_async().await;
+    fields.assert_async().await;
+    write.assert_async().await;
+}
+
+#[tokio::test]
+async fn convert_rejects_a_target_whose_required_fields_are_missing() {
+    let fixture = ConvertFixture::new();
+    let mut server = Server::new_async().await;
+    let item = fixture
+        .mock_item(
+            &mut server,
+            fixture.detail(&fixture.current, CONVERT_CURRENT_TYPE, "100005", "待处理"),
+        )
+        .await;
+    let types = fixture
+        .mock_space_types(&mut server, fixture.listed_types())
+        .await;
+    let workflow = fixture
+        .mock_target_workflow(
+            &mut server,
+            r#"{"name": "默认需求工作流", "statuses": [{"id": "100005", "name": "待处理"}]}"#,
+        )
+        .await;
+    let fields = fixture
+        .mock_target_fields(
+            &mut server,
+            r#"[{"id": "1ee3", "name": "辅助优先级", "format": "int", "required": true, "defaultValue": null}]"#,
+        )
+        .await;
+    let write = ConvertFixture::mock_no_write(&mut server).await;
+
+    let client = ApiClient::new("token", &server.url(), 5).unwrap();
+    let error = convert_workitem(&fixture.args(&fixture.target), &client, &fixture.org_id)
+        .await
+        .unwrap_err();
+
+    assert!(error
+        .to_string()
+        .contains("has no value for: 辅助优先级 (fieldIdentifier: 1ee3, id: 1ee3, format: int)"));
+    item.assert_async().await;
+    types.assert_async().await;
+    workflow.assert_async().await;
+    fields.assert_async().await;
+    write.assert_async().await;
+}
+
+#[tokio::test]
+async fn convert_fails_when_the_read_back_does_not_show_the_target_type() {
+    let fixture = ConvertFixture::new();
+    let mut server = Server::new_async().await;
+    let before = fixture
+        .mock_item(
+            &mut server,
+            fixture.detail(&fixture.current, CONVERT_CURRENT_TYPE, "100005", "待处理"),
+        )
+        .await;
+    let types = fixture
+        .mock_space_types(&mut server, fixture.listed_types())
+        .await;
+    let workflow = fixture
+        .mock_target_workflow(
+            &mut server,
+            r#"{"name": "默认需求工作流", "statuses": [{"id": "100005", "name": "待处理"}]}"#,
+        )
+        .await;
+    let fields = fixture.mock_target_fields(&mut server, "[]").await;
+    let write = fixture.mock_write(&mut server).await;
+    // The API answered 204 but stored nothing: the read-back still shows the old type.
+    let after = fixture
+        .mock_item(
+            &mut server,
+            fixture.detail(&fixture.current, CONVERT_CURRENT_TYPE, "100005", "待处理"),
+        )
+        .await;
+
+    let client = ApiClient::new("token", &server.url(), 5).unwrap();
+    let error = convert_workitem(&fixture.args(&fixture.target), &client, &fixture.org_id)
+        .await
+        .unwrap_err();
+
+    let message = error.to_string();
+    assert!(message.contains("was not converted as requested"));
+    assert!(message.contains(&format!(
+        "type is {} (expected {})",
+        fixture.current, fixture.target
+    )));
+    before.assert_async().await;
+    types.assert_async().await;
+    workflow.assert_async().await;
+    fields.assert_async().await;
+    write.assert_async().await;
+    after.assert_async().await;
+}
+
+#[tokio::test]
+async fn convert_rejects_converting_to_the_current_type() {
+    let fixture = ConvertFixture::new();
+    let mut server = Server::new_async().await;
+    let item = fixture
+        .mock_item(
+            &mut server,
+            fixture.detail(&fixture.current, CONVERT_CURRENT_TYPE, "100005", "待处理"),
+        )
+        .await;
+    let nothing_else = server
+        .mock("GET", Matcher::Any)
+        .expect(0)
+        .create_async()
+        .await;
+    let write = ConvertFixture::mock_no_write(&mut server).await;
+
+    let client = ApiClient::new("token", &server.url(), 5).unwrap();
+    let error = convert_workitem(&fixture.args(&fixture.current), &client, &fixture.org_id)
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("already has type '产品类需求'"));
+    item.assert_async().await;
+    nothing_else.assert_async().await;
+    write.assert_async().await;
+}
+
+#[tokio::test]
+async fn convert_rejects_a_workitem_without_a_type() {
+    let fixture = ConvertFixture::new();
+    let mut server = Server::new_async().await;
+    let mut detail = fixture.detail(&fixture.current, CONVERT_CURRENT_TYPE, "100005", "待处理");
+    detail["workitemType"] = json!(null);
+    let item = fixture.mock_item(&mut server, detail).await;
+    let write = ConvertFixture::mock_no_write(&mut server).await;
+
+    let client = ApiClient::new("token", &server.url(), 5).unwrap();
+    let error = convert_workitem(&fixture.args(&fixture.target), &client, &fixture.org_id)
+        .await
+        .unwrap_err();
+
+    assert!(error
+        .to_string()
+        .contains("has no work-item type or category"));
+    item.assert_async().await;
+    write.assert_async().await;
+}
+
+#[tokio::test]
+async fn convert_rejects_a_space_that_does_not_contain_the_workitem() {
+    let fixture = ConvertFixture::new();
+    let mut server = Server::new_async().await;
+    let item = fixture
+        .mock_item(
+            &mut server,
+            fixture.detail(&fixture.current, CONVERT_CURRENT_TYPE, "100005", "待处理"),
+        )
+        .await;
+    let write = ConvertFixture::mock_no_write(&mut server).await;
+
+    let mut args = fixture.args(&fixture.target);
+    args.space_id = "space-other".into();
+    let client = ApiClient::new("token", &server.url(), 5).unwrap();
+    let error = convert_workitem(&args, &client, &fixture.org_id)
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("belongs to space"));
+    item.assert_async().await;
+    write.assert_async().await;
+}
+
+#[test]
+fn workflow_status_ids_reads_a_single_workflow_or_a_list() {
+    let single =
+        json!({"name": "默认需求工作流", "statuses": [{"id": "100005", "name": "待处理"}]});
+    let list = json!([
+        {"id": "wf-1", "name": "流程一", "statuses": [{"id": "100005", "name": "待处理"}, {"id": "100010", "name": "处理中"}]},
+        {"id": "wf-2", "name": "流程二", "statuses": [{"id": "100014", "name": "已完成"}]}
+    ]);
+
+    assert_eq!(
+        workflow_status_ids(&single),
+        [("100005".to_string(), "待处理".to_string())]
+    );
+    assert_eq!(
+        workflow_status_ids(&list),
+        [
+            ("100005".to_string(), "待处理".to_string()),
+            ("100010".to_string(), "处理中".to_string()),
+            ("100014".to_string(), "已完成".to_string())
+        ]
+    );
+    assert!(workflow_status_ids(&json!(null)).is_empty());
+}
+
+#[test]
+fn workitem_field_is_set_ignores_empty_values() {
+    let detail = json!({
+        "subject": "标题",
+        "verifier": null,
+        "assignedTo": {"id": "", "name": ""},
+        "sprint": {"id": "sprint-1", "name": "迭代一"},
+        "labels": [],
+        "customFieldValues": [
+            {"fieldId": "1ee3", "values": [{"identifier": "", "displayValue": ""}]},
+            {"fieldId": "101586", "values": [{"identifier": "8", "displayValue": "8"}]}
+        ]
+    });
+
+    assert!(workitem_field_is_set(&detail, "subject"));
+    assert!(workitem_field_is_set(&detail, "sprint"));
+    assert!(workitem_field_is_set(&detail, "101586"));
+    assert!(!workitem_field_is_set(&detail, "verifier"));
+    assert!(!workitem_field_is_set(&detail, "assignedTo"));
+    assert!(!workitem_field_is_set(&detail, "labels"));
+    assert!(!workitem_field_is_set(&detail, "1ee3"));
+    assert!(!workitem_field_is_set(&detail, "missing"));
+}
+
+#[test]
+fn conversion_read_back_must_keep_category_serial_number_and_parent() {
+    let target = WorkitemTypeInfo {
+        id: "type-tech",
+        name: "技术类需求",
+        category_id: "Req",
+    };
+    let before = json!({"categoryId": "Req", "serialNumber": "MMCL-1653", "parentId": "parent-1"});
+    let mut after = json!({
+        "categoryId": "Req",
+        "serialNumber": "MMCL-1653",
+        "parentId": "parent-1",
+        "workitemType": {"id": "type-tech", "name": "技术类需求"}
+    });
+    ensure_conversion_applied(&before, &after, "work-1", target).unwrap();
+
+    after["categoryId"] = json!("Task");
+    after["serialNumber"] = json!("MMCL-1700");
+    after["parentId"] = json!(null);
+    let error = ensure_conversion_applied(&before, &after, "work-1", target).unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("categoryId is \"Task\" (expected \"Req\")"));
+    assert!(message.contains("serialNumber is \"MMCL-1700\" (expected \"MMCL-1653\")"));
+    assert!(message.contains("parentId is null (expected \"parent-1\")"));
 }

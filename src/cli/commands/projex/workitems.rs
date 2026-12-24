@@ -163,8 +163,9 @@ fn label_details(labels: &[ResolvedLabel]) -> String {
 ///
 /// `workitemType` is absent from the field configuration, yet the update endpoint accepts it
 /// without validation: a cross-category target leaves `categoryId` stale, and an unknown ID is
-/// stored as-is and makes every later update of the work item fail.
-const WORKITEM_TYPE_FIELD_UNSUPPORTED: &str = "--field workitemType=... is not supported: the CLI cannot change a work item's type, and the API accepts this key without validation, which can leave the work item with a missing type or a stale category. Change the type in the YunXiao web UI instead.";
+/// stored as-is and makes every later update of the work item fail. `workitems convert` checks
+/// the target before sending it.
+const WORKITEM_TYPE_FIELD_UNSUPPORTED: &str = "--field workitemType=... is not supported: the API accepts this key without validation, and a wrong value can leave the work item with a missing type or a stale category. To switch to another type of the same category, run: yunxiao projex workitems convert. Types of another category can only be changed in the YunXiao web UI.";
 
 fn validate_dynamic_field_overrides(
     fields: &[(String, String)],
@@ -314,10 +315,12 @@ fn update_reserved_fields(
 
 /// Reject `update --type-id` values that differ from the work item's current type.
 ///
-/// `--type-id` only scopes field validation. YunXiao's OpenAPI has no supported way to change
-/// a work item's type, so a different ID would otherwise exit 0 without changing anything.
+/// `--type-id` only scopes field validation. A type change goes through `workitems convert`,
+/// which checks the target first; a different ID would otherwise exit 0 without changing
+/// anything.
 fn ensure_update_type_is_current(
     detail: &serde_json::Value,
+    space_id: &str,
     workitem_id: &str,
     type_id: &str,
 ) -> Result<()> {
@@ -335,8 +338,10 @@ fn ensure_update_type_is_current(
         .unwrap_or(unknown);
     Err(CliError::Config(format!(
         "update cannot change the type of work item '{workitem_id}' (current type: {current_name} ({})); \
-         --type-id names {type_id}. YunXiao's OpenAPI has no supported way to convert a work item: \
-         change the type in the YunXiao web UI. Pass the current type ID with --type-id or omit the option.",
+         --type-id names {type_id}. To switch to another type of the same category, run: \
+         yunxiao projex workitems convert --space-id {space_id} --workitem-id {workitem_id} --type-id {type_id}. \
+         Types of another category can only be changed in the Yunxiao web UI. \
+         Pass the current type ID with --type-id or omit the option.",
         current_id.unwrap_or(unknown)
     )))
 }
@@ -359,6 +364,277 @@ fn ensure_update_has_changes(body: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+/// The type and category a work item has before a conversion.
+#[derive(Debug, Clone, Copy)]
+struct CurrentWorkitemType<'a> {
+    type_id: &'a str,
+    type_name: &'a str,
+    category_id: &'a str,
+}
+
+/// A work-item type as listed by the type endpoints.
+#[derive(Debug, Clone, Copy)]
+struct WorkitemTypeInfo<'a> {
+    id: &'a str,
+    name: &'a str,
+    category_id: &'a str,
+}
+
+/// Read the current type and category of a work item from its detail.
+fn current_workitem_type(detail: &serde_json::Value) -> Result<CurrentWorkitemType<'_>> {
+    let text = |key: &str| {
+        detail
+            .get("workitemType")
+            .and_then(|t| t.get(key))
+            .and_then(serde_json::Value::as_str)
+    };
+    let category_id = detail.get("categoryId").and_then(serde_json::Value::as_str);
+    let (Some(type_id), Some(category_id)) = (text("id"), category_id) else {
+        return Err(CliError::Config(
+            "The work item has no work-item type or category, so there is no category to convert within. Repair the work item in the YunXiao web UI."
+                .into(),
+        ));
+    };
+    Ok(CurrentWorkitemType {
+        type_id,
+        type_name: text("name").unwrap_or("<unnamed>"),
+        category_id,
+    })
+}
+
+/// Find a type by ID in a type listing.
+fn find_workitem_type<'a>(
+    types: &'a serde_json::Value,
+    type_id: &'a str,
+) -> Option<WorkitemTypeInfo<'a>> {
+    types.as_array()?.iter().find_map(|entry| {
+        let listed_id = entry.get("id").and_then(serde_json::Value::as_str);
+        (listed_id == Some(type_id)).then(|| WorkitemTypeInfo {
+            id: type_id,
+            name: entry
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("<unnamed>"),
+            category_id: entry
+                .get("categoryId")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default(),
+        })
+    })
+}
+
+/// Explain why `convert --type-id` is not another enabled type of the work item's category.
+///
+/// The API stores any type ID without checking the project, so the target has to be validated
+/// here: another category would leave `categoryId` stale, and a disabled type cannot be used in
+/// the space.
+fn reject_convert_target(
+    workitem_id: &str,
+    current: &CurrentWorkitemType<'_>,
+    target_id: &str,
+    space_types: &serde_json::Value,
+    org_types: &serde_json::Value,
+) -> CliError {
+    let Some(target) = find_workitem_type(org_types, target_id) else {
+        return CliError::Config(format!(
+            "Unknown work-item type ID '{target_id}'. List the types of a category via: yunxiao projex workitems types --space-id <SPACE_ID> --category <CATEGORY>"
+        ));
+    };
+    if target.category_id != current.category_id {
+        return CliError::Config(format!(
+            "Cannot convert work item '{workitem_id}' from type '{}' (category {}) to type '{}' ({}): \
+             convert only switches between types of the same category. YunXiao's API keeps categoryId unchanged \
+             when the type belongs to another category, so the work item would stay in the {} lists. \
+             Change the category in the YunXiao web UI.",
+            current.type_name, current.category_id, target.name, target.id, current.category_id
+        ));
+    }
+    let enabled = space_types
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("name").and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>()
+        .join(", ");
+    CliError::Config(format!(
+        "Type '{}' ({}) is a {} type but is not enabled in this space, so work item '{workitem_id}' cannot use it. \
+         Enable the type in the project settings first. Enabled {} types: {}",
+        target.name, target.id, target.category_id, target.category_id, enabled
+    ))
+}
+
+/// Statuses (ID, name) of every workflow in a `workitems flow --type-id` response.
+///
+/// The response holds a single workflow or a list of workflows.
+fn workflow_status_ids(workflow: &serde_json::Value) -> Vec<(String, String)> {
+    let workflows = match workflow {
+        serde_json::Value::Array(list) => list.iter().collect(),
+        single => vec![single],
+    };
+    workflows
+        .iter()
+        .filter_map(|entry| entry.get("statuses").and_then(serde_json::Value::as_array))
+        .flatten()
+        .map(|status| {
+            let text = |key: &str| {
+                status
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            (text("id"), text("name"))
+        })
+        .collect()
+}
+
+/// Reject a conversion while the work item is in a status the target type's workflow lacks.
+///
+/// The API keeps the status as-is when the type changes, so the work item would be left outside
+/// the target workflow.
+fn ensure_status_in_target_workflow(
+    workitem_id: &str,
+    status_id: &str,
+    status_name: &str,
+    target: WorkitemTypeInfo<'_>,
+    statuses: &[(String, String)],
+) -> Result<()> {
+    if statuses.is_empty() || statuses.iter().any(|(id, _)| id == status_id) {
+        return Ok(());
+    }
+    let options = statuses
+        .iter()
+        .map(|(id, name)| format!("{name} ({id})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(CliError::Config(format!(
+        "Work item '{workitem_id}' is in status '{status_name}' ({status_id}), which the workflow of type '{}' does not have; \
+         converting now would leave it outside that workflow. Move it to one of these statuses first, then convert again: {options}.",
+        target.name
+    )))
+}
+
+/// Whether a JSON value from a work-item detail counts as a set field.
+fn value_is_set(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::String(text)) => !text.is_empty(),
+        Some(serde_json::Value::Array(items)) => !items.is_empty(),
+        Some(serde_json::Value::Object(fields)) => {
+            match fields.get("id").and_then(serde_json::Value::as_str) {
+                Some(id) => !id.is_empty(),
+                None => !fields.is_empty(),
+            }
+        }
+        Some(_) => true,
+    }
+}
+
+/// Whether a work item has a value for a field: a custom field value entry or a top-level field.
+fn workitem_field_is_set(detail: &serde_json::Value, field_id: &str) -> bool {
+    let custom = detail
+        .get("customFieldValues")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|entries| {
+            entries.iter().find(|entry| {
+                entry.get("fieldId").and_then(serde_json::Value::as_str) == Some(field_id)
+            })
+        })
+        .and_then(|entry| entry.get("values"))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|values| {
+            values.iter().any(|value| {
+                value_is_set(value.get("identifier")) || value_is_set(value.get("displayValue"))
+            })
+        });
+    custom || value_is_set(detail.get(field_id))
+}
+
+/// Required fields of a target type, without defaults, that the work item has no value for.
+fn missing_required_target_fields<'a>(
+    field_configs: &'a HashMap<String, FieldConfig>,
+    detail: &serde_json::Value,
+) -> Vec<&'a FieldConfig> {
+    let mut missing: Vec<&FieldConfig> = field_configs
+        .values()
+        .filter(|field| {
+            field.required
+                && field.default_value.is_none()
+                && !workitem_field_is_set(detail, &field.field_identifier)
+        })
+        .collect();
+    missing.sort_by(|left, right| left.field_identifier.cmp(&right.field_identifier));
+    missing
+}
+
+/// Reject a conversion that would leave the work item without a required field of the target type.
+fn ensure_required_target_fields(
+    workitem_id: &str,
+    target: WorkitemTypeInfo<'_>,
+    missing: &[&FieldConfig],
+) -> Result<()> {
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let details = missing
+        .iter()
+        .map(|field| {
+            format!(
+                "{} (fieldIdentifier: {}, id: {}, format: {})",
+                field.field_name, field.field_identifier, field.field_id, field.field_format
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    Err(CliError::Config(format!(
+        "Type '{}' ({}) requires fields that work item '{workitem_id}' has no value for: {details}. \
+         Set them on the work item first, or convert it in the YunXiao web UI.",
+        target.name, target.id
+    )))
+}
+
+/// Confirm that the converted work item has the target type and nothing else moved.
+fn ensure_conversion_applied(
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+    workitem_id: &str,
+    target: WorkitemTypeInfo<'_>,
+) -> Result<()> {
+    let text = |value: Option<&serde_json::Value>| {
+        value
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "<absent>".into())
+    };
+    let actual_type = after
+        .get("workitemType")
+        .and_then(|t| t.get("id"))
+        .and_then(serde_json::Value::as_str);
+    let mut mismatches = Vec::new();
+    if actual_type != Some(target.id) {
+        mismatches.push(format!(
+            "type is {} (expected {})",
+            actual_type.unwrap_or("<none>"),
+            target.id
+        ));
+    }
+    for key in ["categoryId", "serialNumber", "parentId"] {
+        if before.get(key) != after.get(key) {
+            mismatches.push(format!(
+                "{key} is {} (expected {})",
+                text(after.get(key)),
+                text(before.get(key))
+            ));
+        }
+    }
+    if mismatches.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::Api(format!(
+        "Work item '{workitem_id}' was not converted as requested: {}. Check it in the YunXiao web UI before retrying.",
+        mismatches.join("; ")
+    )))
+}
+
 /// Arguments for `projex workitems`.
 #[derive(Debug, Args)]
 pub struct WorkitemsArgs {
@@ -377,6 +653,13 @@ pub enum WorkitemsCmds {
     Create(WiCreateArgs),
     /// Update an existing work item.
     Update(WiUpdateArgs),
+    /// Change a work item's type to another type of the same category.
+    ///
+    /// The work item stays in place: serial number, parent, status and field values are unchanged.
+    /// The target type must be enabled in the project and its workflow must contain the work
+    /// item's current status. Types of another category cannot be converted; change those in the
+    /// YunXiao web UI.
+    Convert(WiConvertArgs),
     /// List work-item types in a space.
     Types(WiTypesArgs),
     /// Get field configuration for a work-item type.
@@ -494,7 +777,7 @@ pub struct WiUpdateArgs {
     /// Work item ID. Get via: yunxiao projex workitems search --space-id <SPACE_ID>
     #[arg(long)]
     pub workitem_id: String,
-    /// Work-item type ID (optional). Must be the work item's current type: update cannot change a work item's type.
+    /// Work-item type ID (optional). Must be the work item's current type; to change the type use `workitems convert`.
     /// Get via: yunxiao projex workitems get --space-id <SPACE_ID> --workitem-id <ID>
     #[arg(long)]
     pub type_id: Option<String>,
@@ -524,9 +807,23 @@ pub struct WiUpdateArgs {
     #[arg(long, value_enum, default_value = "markdown")]
     pub description_format: DescriptionFormat,
     /// Dynamic field in format "fieldId=value", can be used multiple times.
-    /// Use "yunxiao projex workitems fields --space-id <SPACE_ID> --type-id <TYPE_ID>" to get available field IDs. Labels must use --labels; workitemType is rejected.
+    /// Use "yunxiao projex workitems fields --space-id <SPACE_ID> --type-id <TYPE_ID>" to get available field IDs. Labels must use --labels; to change the type use `workitems convert`.
     #[arg(long = "field")]
     pub fields: Vec<String>,
+}
+
+/// Arguments for `projex workitems convert`.
+#[derive(Debug, Args)]
+pub struct WiConvertArgs {
+    /// Project space ID. Get via: yunxiao projex projects search
+    #[arg(long)]
+    pub space_id: String,
+    /// Work item ID. Get via: yunxiao projex workitems search --space-id <SPACE_ID>
+    #[arg(long)]
+    pub workitem_id: String,
+    /// Target work-item type ID. Get via: yunxiao projex workitems types --space-id <SPACE_ID> --category <CATEGORY>
+    #[arg(long)]
+    pub type_id: String,
 }
 
 /// Arguments for `projex workitems types`.
@@ -1058,7 +1355,7 @@ async fn update_workitem(
                 &[],
             )
             .await?;
-        ensure_update_type_is_current(&detail, &args.workitem_id, type_id)?;
+        ensure_update_type_is_current(&detail, &args.space_id, &args.workitem_id, type_id)?;
         let _field_configs = get_field_configs(client, org_id, &args.space_id, type_id).await?;
     }
 
@@ -1101,6 +1398,99 @@ async fn update_workitem(
     }
 }
 
+/// Change a work item's type to another type of the same category.
+///
+/// The update endpoint takes the new type as an undocumented `workitemType` key and stores it
+/// without validation, so every precondition is checked here first and the result is read back.
+async fn convert_workitem(
+    args: &WiConvertArgs,
+    client: &ApiClient,
+    org_id: &str,
+) -> Result<serde_json::Value> {
+    let base = format!("/oapi/v1/projex/organizations/{org_id}");
+    let path = format!("{base}/workitems/{}", args.workitem_id);
+    let before = client.get(&path, &[]).await?;
+    let current = current_workitem_type(&before)?;
+
+    let actual_space = before
+        .get("space")
+        .and_then(|space| space.get("id"))
+        .and_then(serde_json::Value::as_str);
+    if let Some(actual_space) = actual_space.filter(|space| *space != args.space_id) {
+        return Err(CliError::Config(format!(
+            "Work item '{}' belongs to space '{}', not '{}'.",
+            args.workitem_id, actual_space, args.space_id
+        )));
+    }
+    if current.type_id == args.type_id {
+        return Err(CliError::Config(format!(
+            "Work item '{}' already has type '{}' ({}); nothing to convert.",
+            args.workitem_id, current.type_name, current.type_id
+        )));
+    }
+
+    let space_types = client
+        .get(
+            &format!("{base}/projects/{}/workitemTypes", args.space_id),
+            &[("category", current.category_id)],
+        )
+        .await?;
+    let target = match find_workitem_type(&space_types, &args.type_id) {
+        Some(target) => target,
+        None => {
+            let org_types = client.get(&format!("{base}/workitemTypes"), &[]).await?;
+            return Err(reject_convert_target(
+                &args.workitem_id,
+                &current,
+                &args.type_id,
+                &space_types,
+                &org_types,
+            ));
+        }
+    };
+
+    let workflow = client
+        .get(
+            &format!(
+                "{base}/projects/{}/workitemTypes/{}/workflows",
+                args.space_id, target.id
+            ),
+            &[],
+        )
+        .await?;
+    let status = before.get("status");
+    if let Some(status_id) = status
+        .and_then(|status| status.get("id"))
+        .and_then(serde_json::Value::as_str)
+    {
+        let status_name = status
+            .and_then(|status| status.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("<unnamed>");
+        ensure_status_in_target_workflow(
+            &args.workitem_id,
+            status_id,
+            status_name,
+            target,
+            &workflow_status_ids(&workflow),
+        )?;
+    }
+
+    let field_configs = get_field_configs(client, org_id, &args.space_id, target.id).await?;
+    ensure_required_target_fields(
+        &args.workitem_id,
+        target,
+        &missing_required_target_fields(&field_configs, &before),
+    )?;
+
+    client
+        .put(&path, &json!({"workitemType": target.id}))
+        .await?;
+    let after = client.get(&path, &[]).await?;
+    ensure_conversion_applied(&before, &after, &args.workitem_id, target)?;
+    Ok(after)
+}
+
 fn resolve_fields_space_id(args: &WiFieldsArgs) -> Result<&str> {
     match (args.space_id.as_deref(), args.project_id.as_deref()) {
         (Some(space_id), Some(project_id)) if space_id != project_id => Err(CliError::Config(
@@ -1136,6 +1526,10 @@ pub(super) async fn exec_workitems(
         }
         WorkitemsCmds::Update(u) => {
             let data = update_workitem(u, client, oid).await?;
+            output::print_output(&data, format)?;
+        }
+        WorkitemsCmds::Convert(c) => {
+            let data = convert_workitem(c, client, oid).await?;
             output::print_output(&data, format)?;
         }
         WorkitemsCmds::Types(t) => {

@@ -56,7 +56,7 @@
 | ListWorkitemEstimate | 获取工作项预估 | ❌ **未实现** | 需补充 |
 | GetWorkitemFile | 获取工作项文件 | ❌ **未实现** | 需补充 |
 
-**平台未开放**：修改工作项类型（原地转换）没有对应的 OpenAPI，CLI 无法实现，只能在网页端操作。`projex workitems update --type-id` 传入与当前类型不一致的 ID 时会报错。详见 [调研记录](research/workitem-type-conversion.md)。
+**平台未开放**：修改工作项类型没有对应的 OpenAPI。同类别转换通过 `UpdateWorkitem` 上未文档化的 `workitemType` key 实现，命令是 `projex workitems convert`；跨类别转换会让 `categoryId` 不同步，CLI 不支持，只能在网页端操作。详见 [调研记录](research/workitem-type-conversion.md)。
 
 ---
 
