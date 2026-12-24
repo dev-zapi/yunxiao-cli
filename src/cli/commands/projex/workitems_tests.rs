@@ -624,6 +624,180 @@ fn minimal_update_args(description_format: DescriptionFormat) -> WiUpdateArgs {
 }
 
 #[test]
+fn workitem_type_cannot_be_set_through_dynamic_fields() {
+    let fields = vec![("workitemType".to_string(), "type-task".to_string())];
+    let error = validate_dynamic_field_overrides(&fields, &HashSet::new()).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("cannot change a work item's type"));
+}
+
+#[test]
+fn update_type_id_must_name_the_current_type() {
+    let detail = json!({"workitemType": {"id": "type-req", "name": "产品类需求"}});
+    ensure_update_type_is_current(&detail, "work-1", "type-req").unwrap();
+
+    let error = ensure_update_type_is_current(&detail, "work-1", "type-task").unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("update cannot change the type of work item 'work-1'"));
+    assert!(message.contains("产品类需求 (type-req)"));
+    assert!(message.contains("--type-id names type-task"));
+    assert!(message.contains("web UI"));
+}
+
+#[test]
+fn update_treats_a_missing_current_type_as_a_mismatch() {
+    let detail = json!({"workitemType": null});
+    let error = ensure_update_type_is_current(&detail, "work-1", "type-req").unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("current type: <unknown> (<unknown>)"));
+}
+
+#[test]
+fn update_without_any_change_is_rejected() {
+    ensure_update_has_changes(&json!({})).unwrap_err();
+    ensure_update_has_changes(&json!({"subject": "x"})).unwrap();
+}
+
+#[tokio::test]
+async fn update_rejects_a_type_change_without_sending_a_write() {
+    let mut server = Server::new_async().await;
+    let detail = server
+        .mock(
+            "GET",
+            "/oapi/v1/projex/organizations/org-1/workitems/work-1",
+        )
+        .with_body(
+            json!({
+                "id": "work-1",
+                "serialNumber": "MMCL-1653",
+                "categoryId": "Req",
+                "workitemType": {"id": "type-req", "name": "产品类需求"}
+            })
+            .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let field_configs = server
+        .mock(
+            "GET",
+            "/oapi/v1/projex/organizations/org-1/projects/space-1/workitemTypes/type-task/fields",
+        )
+        .expect(0)
+        .create_async()
+        .await;
+    let write = server
+        .mock("PUT", Matcher::Any)
+        .expect(0)
+        .create_async()
+        .await;
+
+    let mut args = minimal_update_args(DescriptionFormat::Markdown);
+    args.type_id = Some("type-task".into());
+    let client = ApiClient::new("token", &server.url(), 5).unwrap();
+    let error = update_workitem(&args, &client, "org-1").await.unwrap_err();
+
+    assert!(error.to_string().contains("update cannot change the type"));
+    detail.assert_async().await;
+    field_configs.assert_async().await;
+    write.assert_async().await;
+}
+
+#[tokio::test]
+async fn update_with_the_current_type_sends_only_the_requested_fields() {
+    let mut server = Server::new_async().await;
+    let suffix = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+    let org_id = format!("org-{suffix}");
+    let space_id = format!("space-{suffix}");
+    let type_id = format!("type-{suffix}");
+    let detail = server
+        .mock(
+            "GET",
+            format!("/oapi/v1/projex/organizations/{org_id}/workitems/work-1").as_str(),
+        )
+        .with_body(json!({"workitemType": {"id": type_id, "name": "任务"}}).to_string())
+        .expect(1)
+        .create_async()
+        .await;
+    let field_configs = server
+        .mock(
+            "GET",
+            format!(
+                "/oapi/v1/projex/organizations/{org_id}/projects/{space_id}/workitemTypes/{type_id}/fields"
+            )
+            .as_str(),
+        )
+        .with_body("[]")
+        .expect(1)
+        .create_async()
+        .await;
+    let write = server
+        .mock(
+            "PUT",
+            format!("/oapi/v1/projex/organizations/{org_id}/workitems/work-1").as_str(),
+        )
+        .match_body(Matcher::Json(json!({"subject": "实现列表"})))
+        .expect(1)
+        .create_async()
+        .await;
+
+    let mut args = minimal_update_args(DescriptionFormat::Markdown);
+    args.space_id = space_id;
+    args.type_id = Some(type_id);
+    args.subject = Some("实现列表".into());
+    let client = ApiClient::new("token", &server.url(), 5).unwrap();
+    update_workitem(&args, &client, &org_id).await.unwrap();
+
+    detail.assert_async().await;
+    field_configs.assert_async().await;
+    write.assert_async().await;
+}
+
+#[tokio::test]
+async fn update_without_changes_sends_no_write() {
+    let mut server = Server::new_async().await;
+    let write = server
+        .mock("PUT", Matcher::Any)
+        .expect(0)
+        .create_async()
+        .await;
+
+    let args = minimal_update_args(DescriptionFormat::Markdown);
+    let client = ApiClient::new("token", &server.url(), 5).unwrap();
+    let error = update_workitem(&args, &client, "org-1").await.unwrap_err();
+
+    assert!(error.to_string().contains("Nothing to update"));
+    write.assert_async().await;
+}
+
+#[tokio::test]
+async fn update_rejects_the_workitem_type_field_before_any_request() {
+    let mut server = Server::new_async().await;
+    let read = server
+        .mock("GET", Matcher::Any)
+        .expect(0)
+        .create_async()
+        .await;
+    let write = server
+        .mock("PUT", Matcher::Any)
+        .expect(0)
+        .create_async()
+        .await;
+
+    let mut args = minimal_update_args(DescriptionFormat::Markdown);
+    args.fields = vec!["workitemType=type-task".into()];
+    let client = ApiClient::new("token", &server.url(), 5).unwrap();
+    let error = update_workitem(&args, &client, "org-1").await.unwrap_err();
+
+    assert!(error
+        .to_string()
+        .contains("cannot change a work item's type"));
+    read.assert_async().await;
+    write.assert_async().await;
+}
+
+#[test]
 fn update_body_defaults_format_to_markdown_when_description_set() {
     // Regression: an update that carries a description must always send formatType,
     // otherwise YunXiao resets the stored description to RICHTEXT.

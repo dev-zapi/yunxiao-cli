@@ -219,6 +219,8 @@ Agent 必须仔细区分，避免参数传递错误。
 - 更新状态前：优先读共享配置的状态字典；无字典或 ID 失效时，先 `workitems flow` 获取可用 status_id（注意传 ID，不传中文显示名）
 - 设置字段前：先 `workitems fields --space-id` 获取 fieldIdentifier、格式类型和必填字段
 - 标签直接使用 `--labels` 传 ID 或精确名称；不要使用 `--field labels=...`
+- `workitems update` 不能修改工作项类型（包括需求转任务）：云效 OpenAPI 没有可用的转换接口，`--type-id` 传入其他类型会直接报错。需要改类型时到云效网页端操作，不要使用 `--field workitemType=...`（CLI 会拒绝）
+- `workitems update` 至少带一个修改项（如 `--subject`、`--status`、`--field`），否则报错 `Nothing to update`
 - `workitems create` 默认返回 CLI 自动轮询后的稳定详情；仅在需要原始响应时使用 `--wait-timeout 0`
 
 ---
@@ -352,4 +354,13 @@ export YUNXIAO_CLI_TOKEN="pt_xxx"
 
 ```bash
 yunxiao projex workitems types --space-id proj-xxx --category Req --org-id org-xxx --output json
+```
+
+### "update cannot change the type of work item"
+
+`workitems update --type-id` 传了和当前类型不一致的 ID。CLI 不能修改工作项类型，云效 OpenAPI 没有可用的转换接口。需要改类型（例如把需求转成任务）时到云效网页端操作；`--type-id` 只传当前类型或不传：
+
+```bash
+# 查看工作项当前类型
+yunxiao projex workitems get --space-id proj-xxx --workitem-id <WORKITEM_ID> --org-id org-xxx --output json
 ```

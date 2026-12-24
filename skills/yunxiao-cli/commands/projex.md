@@ -23,6 +23,8 @@
 
 Agent 必须仔细区分这些差异，避免参数传递错误。
 
+**修改工作项类型**：CLI 不能修改工作项类型（包括需求转任务）。云效 OpenAPI 没有可用的转换接口，`workitems update --type-id` 传入其他类型会直接报错。需要改类型时到云效网页端操作；不要用 `--field workitemType=...`，CLI 会拒绝。
+
 ### ID 链路查询流程
 
 Agent 查询数据时需要按以下链路逐步获取 ID:
@@ -162,6 +164,10 @@ type_id            [workitems get]
 - `workitems delete`: 删除工作项
 - `workitems attachments create`: 上传附件
 - `workitems comments delete`: 删除评论
+
+平台未开放的功能（CLI 无法实现）：
+
+- 修改工作项类型：云效 OpenAPI 没有转换接口，只能在网页端操作。`workitems update --type-id` 传入其他类型会直接报错
 
 ### 迭代管理未实现
 
@@ -641,7 +647,7 @@ yunxiao projex workitems update --space-id <PROJECT_ID> --workitem-id <WORKITEM_
 | `--org-id` | 组织 ID | 是 |
 | `--space-id` | 项目 ID | 是 |
 | `--workitem-id` | 工作项 ID | 是 |
-| `--type-id` | 工作项类型 ID（可选，用于字段校验）。通过 `yunxiao projex workitems get` 获取 | 否 |
+| `--type-id` | 工作项类型 ID（可选）。必须和当前类型一致，`update` 不能修改工作项类型，传入其他类型会直接报错。通过 `yunxiao projex workitems get` 获取 | 否 |
 | `--subject` | 新标题 | 否 |
 | `--assignee` | 新负责人 Account User `userId`（不是组织成员 `id`） | 否 |
 | `--status` | 新状态 ID | 否 |
@@ -650,7 +656,13 @@ yunxiao projex workitems update --space-id <PROJECT_ID> --workitem-id <WORKITEM_
 | `--description` | 新描述内容（直接输入） | 否 |
 | `--description-file` | 新描述文件路径 | 否 |
 | `--description-format` | 新描述格式：text 或 markdown | 否 |
-| `--field` | 动态字段，格式 `fieldId=value`，可多次使用 | 否 |
+| `--field` | 动态字段，格式 `fieldId=value`，可多次使用。标签用 `--labels`；`workitemType` 会被拒绝 | 否 |
+
+### 限制
+
+- 至少带一个修改项，否则报错 `Nothing to update`。
+- 不能修改工作项类型（包括需求转任务）：云效 OpenAPI 没有可用的转换接口，类型需要到云效网页端修改。`--type-id` 只用于指定当前类型，传入其他类型会报错 `update cannot change the type of work item`。
+- 不要用 `--field workitemType=...` 绕过，CLI 会直接拒绝：这个字段不在字段配置里，API 接收后不校验，可能让工作项类型丢失或类别不一致。
 
 ### 示例
 
@@ -1561,6 +1573,23 @@ yunxiao projex workitems types --space-id proj-xxx --category Req --org-id org-x
 # 使用返回的类型 ID 创建工作项
 yunxiao projex workitems create --space-id proj-xxx --type-id <TYPE_ID> --subject "标题" --org-id org-xxx
 ```
+
+### "update cannot change the type of work item"
+
+**原因**: `workitems update --type-id` 传入的类型和当前类型不一致。`update` 不能修改工作项类型，云效 OpenAPI 没有可用的转换接口。
+
+**解决方案**: 需要修改工作项类型（例如需求转任务）时，到云效网页端操作。`--type-id` 只传当前类型，或者不传：
+
+```bash
+# 查看工作项当前类型
+yunxiao projex workitems get --space-id proj-xxx --workitem-id <WORKITEM_ID> --org-id org-xxx --output json
+```
+
+### "Nothing to update"
+
+**原因**: `workitems update` 没有带任何要修改的字段。
+
+**解决方案**: 至少带一个修改项，例如 `--subject`、`--status`、`--field`。
 
 ### "401 Unauthorized"
 

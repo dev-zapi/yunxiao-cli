@@ -159,6 +159,13 @@ fn label_details(labels: &[ResolvedLabel]) -> String {
         .join(", ")
 }
 
+/// Why `--field workitemType=...` is rejected on `create` and `update`.
+///
+/// `workitemType` is absent from the field configuration, yet the update endpoint accepts it
+/// without validation: a cross-category target leaves `categoryId` stale, and an unknown ID is
+/// stored as-is and makes every later update of the work item fail.
+const WORKITEM_TYPE_FIELD_UNSUPPORTED: &str = "--field workitemType=... is not supported: the CLI cannot change a work item's type, and the API accepts this key without validation, which can leave the work item with a missing type or a stale category. Change the type in the YunXiao web UI instead.";
+
 fn validate_dynamic_field_overrides(
     fields: &[(String, String)],
     reserved_fields: &HashSet<&str>,
@@ -169,6 +176,9 @@ fn validate_dynamic_field_overrides(
                 "Use --labels for labels; --field labels=... bypasses label validation and is not supported."
                     .into(),
             ));
+        }
+        if field_id == "workitemType" {
+            return Err(CliError::Config(WORKITEM_TYPE_FIELD_UNSUPPORTED.into()));
         }
         if reserved_fields.contains(field_id.as_str()) {
             return Err(CliError::Config(format!(
@@ -300,6 +310,53 @@ fn update_reserved_fields(
         reserved.insert("priority");
     }
     reserved
+}
+
+/// Reject `update --type-id` values that differ from the work item's current type.
+///
+/// `--type-id` only scopes field validation. YunXiao's OpenAPI has no supported way to change
+/// a work item's type, so a different ID would otherwise exit 0 without changing anything.
+fn ensure_update_type_is_current(
+    detail: &serde_json::Value,
+    workitem_id: &str,
+    type_id: &str,
+) -> Result<()> {
+    let current = detail.get("workitemType");
+    let current_id = current
+        .and_then(|t| t.get("id"))
+        .and_then(serde_json::Value::as_str);
+    if current_id == Some(type_id) {
+        return Ok(());
+    }
+    let unknown = "<unknown>";
+    let current_name = current
+        .and_then(|t| t.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(unknown);
+    Err(CliError::Config(format!(
+        "update cannot change the type of work item '{workitem_id}' (current type: {current_name} ({})); \
+         --type-id names {type_id}. YunXiao's OpenAPI has no supported way to convert a work item: \
+         change the type in the YunXiao web UI. Pass the current type ID with --type-id or omit the option.",
+        current_id.unwrap_or(unknown)
+    )))
+}
+
+/// Reject an `update` that would send an empty body.
+///
+/// The API answers an empty `PUT` with success, so an update without any value would otherwise
+/// exit 0 without changing anything.
+fn ensure_update_has_changes(body: &serde_json::Value) -> Result<()> {
+    let is_empty = match body.as_object() {
+        Some(object) => object.is_empty(),
+        None => true,
+    };
+    if is_empty {
+        return Err(CliError::Config(
+            "Nothing to update: pass at least one change, e.g. --subject, --assignee, --status, --priority, --labels, --description, or --field."
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Arguments for `projex workitems`.
@@ -437,7 +494,8 @@ pub struct WiUpdateArgs {
     /// Work item ID. Get via: yunxiao projex workitems search --space-id <SPACE_ID>
     #[arg(long)]
     pub workitem_id: String,
-    /// Work-item type ID (optional, for field validation). Get via: yunxiao projex workitems get --space-id <SPACE_ID> --workitem-id <ID>
+    /// Work-item type ID (optional). Must be the work item's current type: update cannot change a work item's type.
+    /// Get via: yunxiao projex workitems get --space-id <SPACE_ID> --workitem-id <ID>
     #[arg(long)]
     pub type_id: Option<String>,
     /// New subject (optional).
@@ -466,7 +524,7 @@ pub struct WiUpdateArgs {
     #[arg(long, value_enum, default_value = "markdown")]
     pub description_format: DescriptionFormat,
     /// Dynamic field in format "fieldId=value", can be used multiple times.
-    /// Use "yunxiao projex workitems fields --space-id <SPACE_ID> --type-id <TYPE_ID>" to get available field IDs. Labels must use --labels.
+    /// Use "yunxiao projex workitems fields --space-id <SPACE_ID> --type-id <TYPE_ID>" to get available field IDs. Labels must use --labels; workitemType is rejected.
     #[arg(long = "field")]
     pub fields: Vec<String>,
 }
@@ -985,14 +1043,24 @@ async fn update_workitem(
     client: &ApiClient,
     org_id: &str,
 ) -> Result<serde_json::Value> {
-    if let Some(type_id) = &args.type_id {
-        let _field_configs = get_field_configs(client, org_id, &args.space_id, type_id).await?;
-    }
-
     let description =
         resolve_description(args.description.as_ref(), args.description_file.as_ref())?;
     let dynamic_fields = parse_dynamic_fields(&args.fields);
     validate_dynamic_field_overrides(&dynamic_fields, &update_reserved_fields(args, &description))?;
+
+    if let Some(type_id) = &args.type_id {
+        let detail = client
+            .get(
+                &format!(
+                    "/oapi/v1/projex/organizations/{org_id}/workitems/{}",
+                    args.workitem_id
+                ),
+                &[],
+            )
+            .await?;
+        ensure_update_type_is_current(&detail, &args.workitem_id, type_id)?;
+        let _field_configs = get_field_configs(client, org_id, &args.space_id, type_id).await?;
+    }
 
     let label_references = args
         .labels
@@ -1011,6 +1079,7 @@ async fn update_workitem(
         args.workitem_id
     );
     let mut body = build_update_body(args, &description, &dynamic_fields, &labels);
+    ensure_update_has_changes(&body)?;
     match client.put(&path, &body).await {
         Ok(data) => Ok(data),
         Err(error) if label_references.is_some() && is_label_validation_error(&error) => {
