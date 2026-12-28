@@ -1,19 +1,59 @@
 //! Comment thread operations on a Codeup merge request.
 
+mod deep_json;
+
+use deep_json::DeepJson;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
-use crate::client::ApiClient;
+use crate::client::{ApiClient, ResponseContext};
 use crate::config::types::OutputFormat;
 use crate::error::{CliError, Result};
 use crate::output;
 
 use super::{require_non_empty_text, MrCommentsReplyArgs};
 
-async fn list(client: &ApiClient, path: &str) -> Result<Value> {
-    client
-        .post(&format!("{path}/comments/list"), &json!({}))
-        .await
+async fn list(client: &ApiClient, path: &str, ids: &[&str]) -> Result<(ResponseContext, DeepJson)> {
+    let body = if ids.is_empty() {
+        json!({})
+    } else {
+        json!({"comment_biz_id_list": ids})
+    };
+    let (response, text) = client
+        .post_text_with_context(&format!("{path}/comments/list"), &body)
+        .await?;
+    let data = DeepJson::parse(&text)
+        .map_err(|error| response.error(format!("Failed to parse comment JSON: {error}")))?;
+    if !data.0.is_array() {
+        return Err(
+            response.error("Could not read merge request comments: expected a comment array")
+        );
+    }
+    Ok((response, data))
+}
+
+async fn with_thread_lookup<T>(
+    client: &ApiClient,
+    path: &str,
+    id: &str,
+    prepare: impl Fn(&CommentThreads<'_>) -> LookupResult<T>,
+) -> Result<T> {
+    let (response, data) = list(client, path, &[]).await?;
+    let mut threads = CommentThreads::default();
+    threads.extend(&data.0);
+    let error = match prepare(&threads) {
+        Ok(prepared) => return Ok(prepared),
+        Err(error) => error,
+    };
+
+    let (filtered_response, filtered) =
+        list(client, path, &[id]).await.map_err(|lookup_error| {
+            response.error(format!(
+                "{error}. Filtered comment lookup failed: {lookup_error}"
+            ))
+        })?;
+    threads.extend(&filtered.0);
+    prepare(&threads).map_err(|error| filtered_response.error(error))
 }
 
 pub(super) async fn print_list(
@@ -21,28 +61,40 @@ pub(super) async fn print_list(
     path: &str,
     format: &OutputFormat,
 ) -> Result<()> {
-    let comments = list(client, path).await?;
+    let (_, data) = list(client, path, &[]).await?;
     if *format == OutputFormat::Json {
-        return output::print_output(&comments, format);
+        return output::print_deep_json(&data.0);
     }
-    let threads = CommentThreads::new(&comments)?;
-    let rows = threads.rows();
+    let mut threads = CommentThreads::default();
+    threads.extend(&data.0);
+    let incomplete = threads.incomplete_ids();
+    let filtered;
+    if !incomplete.is_empty() {
+        match list(client, path, &incomplete).await {
+            Ok((_, data)) => {
+                filtered = data;
+                threads.extend(&filtered.0);
+            }
+            Err(error) => log::debug!("Filtered comment lookup failed: {error}"),
+        }
+    }
+
+    let mut lines = Vec::new();
     let mut table = Vec::new();
-    for row in rows {
-        let author = nonempty_string(&row.comment["author"]["name"])
-            .or_else(|| nonempty_string(&row.comment["author"]["username"]))
-            .unwrap_or("-");
-        let content = row.comment["content"].as_str().unwrap_or("");
+    for row in threads.rows() {
         let id = row_cell(row.id, format);
-        let author = row_cell(author, format);
-        let content = row_cell(content, format);
+        let author = row_cell(row.comment.author().unwrap_or("-"), format);
+        let content = row_cell(row.comment.content().unwrap_or(""), format);
         let resolved = match row.resolved {
             Some(true) => "true",
             Some(false) => "false",
             None => "unknown",
         };
         if *format == OutputFormat::Text {
-            println!("{}\t{id}\t{resolved}\t{author}\t{content}", row.depth);
+            lines.push(format!(
+                "{}\t{id}\t{resolved}\t{author}\t{content}",
+                row.depth
+            ));
         } else {
             table.push(json!({
                 "depth": row.depth,
@@ -54,7 +106,11 @@ pub(super) async fn print_list(
         }
     }
     if *format == OutputFormat::Text {
-        return Ok(());
+        return if lines.is_empty() {
+            Ok(())
+        } else {
+            output::print_output(&Value::String(lines.join("\n")), format)
+        };
     }
     output::print_output(&Value::Array(table), format)
 }
@@ -82,34 +138,39 @@ pub(super) async fn reply(
 ) -> Result<Value> {
     validate_new_content(&args.content)?;
     require_non_empty_text(&args.parent_comment_id, "--parent-comment-id")?;
-    let comments = list(client, path).await?;
-    let threads = CommentThreads::new(&comments)?;
-    let (parent_id, parent) = threads.comment(&args.parent_comment_id)?;
-    let (root_id, root) = threads.root(parent_id)?;
-    let resolved = root["resolved"].as_bool().ok_or_else(|| {
-        CliError::Api(format!(
-            "Could not read resolution state of root comment {root_id}"
-        ))
-    })?;
+    let parent_id = args.parent_comment_id.as_str();
+    let (mut body, reopen) = with_thread_lookup(client, path, parent_id, |threads| {
+        let parent = threads.comment(parent_id)?.1;
+        let (root_id, root) = threads.root(parent_id)?;
+        let resolved = root
+            .read(|data| data["resolved"].as_bool())
+            .ok_or_else(|| format!("Could not read resolution state of root comment {root_id}"))?;
+        let mut body = reply_context(parent_id, parent)?;
+        body["resolved"] = json!(resolved && args.keep_resolved);
+        let reopen = if resolved && !args.keep_resolved {
+            Some((
+                root_id.to_owned(),
+                json!({"content": root_content(root, root_id)?, "resolved": false}),
+            ))
+        } else {
+            None
+        };
+        Ok((body, reopen))
+    })
+    .await?;
 
-    let mut body = reply_context(parent_id, parent)?;
     body["parent_comment_biz_id"] = json!(parent_id);
     body["content"] = json!(args.content);
     body["draft"] = json!(false);
-    body["resolved"] = json!(resolved && args.keep_resolved);
-    let reopen = if resolved && !args.keep_resolved {
-        Some((
-            comment_path(path, root_id)?,
-            json!({"content": root_content(root, root_id)?, "resolved": false}),
-        ))
-    } else {
-        None
+    let reopen = match reopen {
+        Some((root_id, body)) => Some((comment_path(path, &root_id)?, root_id, body)),
+        None => None,
     };
 
     let created = client
         .post_requiring_id(&format!("{path}/comments"), &body, "comment_biz_id")
         .await?;
-    if let Some((root_path, reopen_body)) = reopen {
+    if let Some((root_path, root_id, reopen_body)) = reopen {
         client
             .put_checking_result(&root_path, &reopen_body)
             .await
@@ -133,38 +194,44 @@ pub(super) fn validate_new_content(content: &str) -> Result<()> {
     Ok(())
 }
 
-fn reply_context(id: &str, parent: &Value) -> Result<Value> {
-    let comment_type = match parent["comment_type"].as_str() {
+fn reply_context(id: &str, parent: &Comment<'_>) -> LookupResult<Value> {
+    let comment_type = match parent.read(|data| nonempty_string(&data["comment_type"])) {
         Some(kind @ ("GLOBAL_COMMENT" | "INLINE_COMMENT")) => kind,
         _ => {
-            return Err(CliError::Api(format!(
+            return Err(format!(
                 "Parent comment {id} has an unsupported or missing comment type"
-            )));
+            ))
         }
     };
-    let patchset = nonempty_string(&parent["related_patchset"]["patchSetBizId"])
-        .or_else(|| nonempty_string(&parent["patchset_biz_id"]))
-        .ok_or_else(|| CliError::Api(format!("Parent comment {id} has no patchset ID")))?;
+    let patchset = parent
+        .read(|data| {
+            nonempty_string(&data["related_patchset"]["patchSetBizId"])
+                .or_else(|| nonempty_string(&data["patchset_biz_id"]))
+        })
+        .ok_or_else(|| format!("Parent comment {id} has no patchset ID"))?;
     let mut body = json!({"comment_type": comment_type, "patchset_biz_id": patchset});
     if comment_type == "INLINE_COMMENT" {
         let missing_location = || {
-            CliError::Api(format!(
-                "Parent comment {id} has incomplete inline context (file, line, or comparison patchsets)"
-            ))
+            format!("Parent comment {id} has incomplete inline context (file, line, or comparison patchsets)")
         };
-        let file = nonempty_string(&parent["filePath"])
-            .or_else(|| nonempty_string(&parent["file_path"]))
+        let file = parent
+            .read(|data| {
+                nonempty_string(&data["filePath"]).or_else(|| nonempty_string(&data["file_path"]))
+            })
             .ok_or_else(missing_location)?;
-        let line = parent["line_number"]
-            .as_u64()
-            .filter(|&line| line > 0)
+        let line = parent
+            .read(|data| data["line_number"].as_u64().filter(|&line| line > 0))
             .ok_or_else(missing_location)?;
-        let from = nonempty_string(&parent["from_patchset_biz_id"]).ok_or_else(missing_location)?;
-        let to = nonempty_string(&parent["to_patchset_biz_id"]).ok_or_else(missing_location)?;
+        let from = parent
+            .read(|data| nonempty_string(&data["from_patchset_biz_id"]))
+            .ok_or_else(missing_location)?;
+        let to = parent
+            .read(|data| nonempty_string(&data["to_patchset_biz_id"]))
+            .ok_or_else(missing_location)?;
         if patchset != from && patchset != to {
-            return Err(CliError::Api(format!(
+            return Err(format!(
                 "Parent comment {id} has a patchset ID outside its inline comparison"
-            )));
+            ));
         }
         body["file_path"] = json!(file);
         body["line_number"] = json!(line);
@@ -194,16 +261,19 @@ pub(super) async fn update(
             .put_checking_result(&comment_path(path, id)?, &json!({"content": content}))
             .await;
     };
-    let comments = list(client, path).await?;
-    let threads = CommentThreads::new(&comments)?;
-    let (root_id, root) = threads.root(id)?;
-    let root_path = comment_path(path, root_id)?;
-
-    let root_body = if let Some(content) = content.filter(|_| id == root_id) {
-        json!({"content": content, "resolved": resolved})
-    } else {
-        json!({"content": root_content(root, root_id)?, "resolved": resolved})
-    };
+    let (root_id, root_body) = with_thread_lookup(client, path, id, |threads| {
+        let (root_id, root) = threads.root(id)?;
+        let content = match content.filter(|_| id == root_id) {
+            Some(content) => content,
+            None => root_content(root, root_id)?,
+        };
+        Ok((
+            root_id.to_owned(),
+            json!({"content": content, "resolved": resolved}),
+        ))
+    })
+    .await?;
+    let root_path = comment_path(path, &root_id)?;
     if let Some(content) = content.filter(|_| id != root_id) {
         let edited = client
             .put_checking_result(&comment_path(path, id)?, &json!({"content": content}))
@@ -221,100 +291,135 @@ pub(super) async fn update(
     client.put_checking_result(&root_path, &root_body).await
 }
 
+type LookupResult<T> = std::result::Result<T, String>;
+
+#[derive(Default)]
 struct CommentThreads<'a> {
-    comments: HashMap<&'a str, &'a Value>,
-    parents: HashMap<&'a str, &'a str>,
+    comments: HashMap<&'a str, Comment<'a>>,
+    enclosing_parents: HashMap<&'a str, &'a str>,
     order: Vec<&'a str>,
 }
 
-struct CommentRow<'a> {
+#[derive(Default)]
+struct Comment<'a> {
+    // A flat list entry can include fields absent from its embedded copy.
+    objects: Vec<(bool, &'a Value)>,
+}
+
+impl<'a> Comment<'a> {
+    fn read<T>(&self, read: impl Fn(&'a Value) -> Option<T>) -> Option<T> {
+        self.objects.iter().find_map(|&(_, data)| read(data))
+    }
+
+    fn author(&self) -> Option<&'a str> {
+        self.read(|data| {
+            nonempty_string(&data["author"]["name"])
+                .or_else(|| nonempty_string(&data["author"]["username"]))
+        })
+    }
+
+    fn content(&self) -> Option<&'a str> {
+        self.read(|data| data["content"].as_str())
+    }
+}
+
+struct CommentRow<'a, 'b> {
     id: &'a str,
-    comment: &'a Value,
+    comment: &'b Comment<'a>,
     depth: usize,
     resolved: Option<bool>,
 }
 
 impl<'a> CommentThreads<'a> {
-    fn new(data: &'a Value) -> Result<Self> {
-        let items = data.as_array().ok_or_else(|| {
-            CliError::Api("Could not read merge request comments: expected a comment array".into())
-        })?;
-        let mut comments = HashMap::new();
-        let mut parents = HashMap::new();
-        let mut order = Vec::new();
-        let mut pending = items.iter().rev().collect::<Vec<_>>();
-        while let Some(comment) = pending.pop() {
-            let Some(id) = comment_id(comment) else {
+    fn extend(&mut self, data: &'a Value) {
+        let items = data.as_array().expect("validated comment array");
+        let mut pending: Vec<_> = items.iter().rev().map(|item| (item, None)).collect();
+        while let Some((item, enclosing)) = pending.pop() {
+            let Some(id) = nonempty_string(&item["comment_biz_id"])
+                .or_else(|| enclosing.and_then(|_| nonempty_string(item)))
+            else {
                 continue;
             };
-            comments.entry(id).or_insert_with(|| {
-                order.push(id);
-                comment
+            let comment = self.comments.entry(id).or_insert_with(|| {
+                self.order.push(id);
+                Comment::default()
             });
-            if let Some(children) = comment["child_comments_list"].as_array() {
-                for child in children.iter().rev() {
-                    if let Some(child_id) = nonempty_string(child).or_else(|| comment_id(child)) {
-                        parents.entry(child_id).or_insert(id);
-                    }
-                    if child.is_object() {
-                        pending.push(child);
-                    }
-                }
+            if let Some(parent) = enclosing {
+                self.enclosing_parents.entry(id).or_insert(parent);
+            }
+            if item.is_object() {
+                comment.objects.push((enclosing.is_none(), item));
+            }
+            if let Some(children) = item["child_comments_list"].as_array() {
+                pending.extend(children.iter().rev().map(|child| (child, Some(id))));
             }
         }
-        Ok(Self {
-            comments,
-            parents,
-            order,
-        })
+        for comment in self.comments.values_mut() {
+            comment.objects.sort_by_key(|&(top_level, _)| !top_level);
+        }
     }
 
-    fn comment(&self, id: &str) -> Result<(&'a str, &'a Value)> {
+    fn incomplete_ids(&self) -> Vec<&'a str> {
+        self.order
+            .iter()
+            .copied()
+            .filter(|id| {
+                let comment = &self.comments[id];
+                self.enclosing_parents.contains_key(id)
+                    && comment.content().is_none()
+                    && comment.author().is_none()
+            })
+            .collect()
+    }
+
+    fn comment(&self, id: &str) -> LookupResult<(&'a str, &Comment<'a>)> {
         self.comments
             .get_key_value(id)
-            .map(|(&id, &comment)| (id, comment))
-            .ok_or_else(|| {
-                CliError::Api(format!("Comment {id} was not found on the merge request"))
-            })
+            .map(|(&id, comment)| (id, comment))
+            .ok_or_else(|| format!("Comment {id} was not found on the merge request"))
     }
 
-    fn parent(&self, id: &str, comment: &'a Value) -> Option<&'a str> {
-        nonempty_string(&comment["parent_comment_biz_id"]).or_else(|| self.parents.get(id).copied())
+    fn parent(&self, id: &str) -> Option<&'a str> {
+        let comment = &self.comments[id];
+        let parent = comment
+            .read(|data| nonempty_string(&data["parent_comment_biz_id"]))
+            .or_else(|| self.enclosing_parents.get(id).copied());
+        let root = comment
+            .read(|data| nonempty_string(&data["root_comment_biz_id"]))
+            .filter(|root| *root != id);
+        // Preserve the immediate comment hierarchy whenever its parent is present.
+        parent
+            .filter(|id| self.comments.contains_key(id))
+            .or(root)
+            .or(parent)
     }
 
-    fn root(&self, id: &str) -> Result<(&'a str, &'a Value)> {
+    fn root(&self, id: &str) -> LookupResult<(&'a str, &Comment<'a>)> {
         let (mut current, mut comment) = self.comment(id)?;
         let mut visited = HashSet::new();
         loop {
             if !visited.insert(current) {
-                return Err(CliError::Api(format!(
+                return Err(format!(
                     "Could not find the thread root for comment {id}: cyclic comment references"
-                )));
+                ));
             }
-            let root = nonempty_string(&comment["root_comment_biz_id"])
-                .filter(|root_id| *root_id != current);
-            let Some(next) = root.or_else(|| self.parent(current, comment)) else {
+            let Some(next) = self.parent(current) else {
                 return Ok((current, comment));
             };
             (current, comment) = self.comment(next).map_err(|error| {
-                CliError::Api(format!(
-                    "Could not find the thread root for comment {id}: {error}"
-                ))
+                format!("Could not find the thread root for comment {id}: {error}")
             })?;
         }
     }
 
-    fn rows(&self) -> Vec<CommentRow<'a>> {
+    fn rows(&self) -> Vec<CommentRow<'a, '_>> {
         let mut roots = Vec::new();
         let mut children = HashMap::<_, Vec<_>>::new();
         for &id in &self.order {
-            let comment = self.comments[id];
-            let parent = self
-                .parent(id, comment)
-                .filter(|parent| self.comments.contains_key(parent));
-            let root = nonempty_string(&comment["root_comment_biz_id"])
-                .filter(|root| *root != id && self.comments.contains_key(root));
-            if let Some(parent) = parent.or(root) {
+            if let Some(parent) = self
+                .parent(id)
+                .filter(|parent| self.comments.contains_key(parent))
+            {
                 children.entry(parent).or_default().push(id);
             } else {
                 roots.push(id);
@@ -326,18 +431,21 @@ impl<'a> CommentThreads<'a> {
         let mut pending = Vec::new();
         // Include any comments in disconnected cycles once, with the first one as their display root.
         for root in roots.into_iter().chain(self.order.iter().copied()) {
-            let resolved = self.comments[root]["resolved"].as_bool();
+            let resolved = if self.parent(root).is_none() {
+                self.comments[root].read(|data| data["resolved"].as_bool())
+            } else {
+                None
+            };
             pending.push((root, 0));
             while let Some((id, depth)) = pending.pop() {
                 if !visited.insert(id) {
                     continue;
                 }
-                let comment = self.comments[id];
                 rows.push(CommentRow {
                     id,
-                    comment,
+                    comment: &self.comments[id],
                     depth,
-                    resolved: resolved.or_else(|| comment["resolved"].as_bool()),
+                    resolved,
                 });
                 if let Some(children) = children.get(id) {
                     pending.extend(children.iter().rev().map(|&child| (child, depth + 1)));
@@ -352,15 +460,13 @@ fn nonempty_string(value: &Value) -> Option<&str> {
     value.as_str().filter(|text| !text.trim().is_empty())
 }
 
-fn comment_id(comment: &Value) -> Option<&str> {
-    nonempty_string(&comment["comment_biz_id"])
-}
-
-fn root_content<'a>(root: &'a Value, id: &str) -> Result<&'a str> {
-    root["content"]
-        .as_str()
-        .filter(|content| !content.is_empty())
-        .ok_or_else(|| CliError::Api(format!("Root comment {id} has no content to preserve")))
+fn root_content<'a>(root: &Comment<'a>, id: &str) -> LookupResult<&'a str> {
+    root.read(|data| {
+        data["content"]
+            .as_str()
+            .filter(|content| !content.is_empty())
+    })
+    .ok_or_else(|| format!("Root comment {id} has no content to preserve"))
 }
 
 pub(super) async fn delete(client: &ApiClient, path: &str, id: &str) -> Result<Value> {

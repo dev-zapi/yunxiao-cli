@@ -877,7 +877,7 @@ pub struct MrCommentsArgs {
 /// MR comment operations.
 #[derive(Debug, Subcommand)]
 pub enum MrCommentsCmds {
-    /// List comment threads (nested JSON or one row per comment).
+    /// List comment threads. JSON preserves the API response. Other formats show one row per comment.
     List(MrCommentsListArgs),
     /// Add a top-level comment to a merge request.
     Create(MrCommentsCreateArgs),

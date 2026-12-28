@@ -86,6 +86,18 @@ pub struct ApiResponse {
     pub body: serde_json::Value,
 }
 
+/// Context for endpoints that decode their own response bodies.
+pub(crate) struct ResponseContext {
+    status: reqwest::StatusCode,
+    url: String,
+}
+
+impl ResponseContext {
+    pub(crate) fn error(&self, message: impl std::fmt::Display) -> CliError {
+        CliError::Api(format!("HTTP {} from {}: {message}", self.status, self.url))
+    }
+}
+
 impl ApiClient {
     /// Create a new API client.
     ///
@@ -158,6 +170,29 @@ impl ApiClient {
     pub async fn post(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
         let resp = self.send_post(path, body).await?;
         self.handle_response(resp).await
+    }
+
+    /// Perform a POST for an endpoint that decodes its own JSON response.
+    pub(crate) async fn post_text_with_context(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<(ResponseContext, String)> {
+        let resp = self.send_post(path, body).await?;
+        let context = ResponseContext {
+            status: resp.status(),
+            url: resp.url().to_string(),
+        };
+        if !context.status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(CliError::ApiResponse(ApiError::from_response(
+                &text,
+                context.status.as_u16(),
+                &context.url,
+            )));
+        }
+        let text = resp.text().await.map_err(|error| context.error(error))?;
+        Ok((context, text))
     }
 
     /// Perform a POST and require a nonempty resource ID in its JSON response.

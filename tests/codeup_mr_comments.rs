@@ -40,6 +40,15 @@ fn mock_comments(server: &mut Server, comments: Value) -> mockito::Mock {
         .create()
 }
 
+fn mock_filtered_comments(server: &mut Server, ids: &[&str], comments: &Value) -> mockito::Mock {
+    server
+        .mock("POST", format!("{MR_PATH}/comments/list").as_str())
+        .match_body(Matcher::Json(json!({"comment_biz_id_list": ids})))
+        .with_status(203)
+        .with_body(comments.to_string())
+        .create()
+}
+
 #[test]
 fn resolves_the_root_comment_without_changing_its_content() {
     let mut server = Server::new();
@@ -199,13 +208,17 @@ fn rejects_missing_thread_lookup_data_before_any_update() {
     ];
     for (comments, error) in cases {
         let mut server = Server::new();
+        let filtered = mock_filtered_comments(&mut server, &["child"], &comments).expect(2);
         let list = mock_comments(&mut server, comments).expect(2);
         let put = server.mock("PUT", Matcher::Any).expect(0).create();
+        let url = format!("{}{MR_PATH}/comments/list", server.url());
 
         mr_command(&server, &["comments", "resolve", "--comment-id", "child"])
             .assert()
             .code(1)
-            .stderr(contains(error));
+            .stderr(contains(error))
+            .stderr(contains("HTTP 203"))
+            .stderr(contains(&url));
         mr_command(
             &server,
             &[
@@ -221,8 +234,11 @@ fn rejects_missing_thread_lookup_data_before_any_update() {
         )
         .assert()
         .code(1)
-        .stderr(contains(error));
+        .stderr(contains(error))
+        .stderr(contains("HTTP 203"))
+        .stderr(contains(&url));
         list.assert();
+        filtered.assert();
         put.assert();
     }
 }
@@ -391,9 +407,18 @@ fn reply_makes_no_writes_without_its_required_parent_or_root_data() {
             }]),
             "Root comment parent has no content to preserve",
         ),
+        (
+            json!([{
+                "comment_biz_id": "parent",
+                "comment_type": "GLOBAL_COMMENT",
+                "related_patchset": {"patchSetBizId": "head"}
+            }]),
+            "Could not read resolution state of root comment parent",
+        ),
     ];
     for (comments, error) in cases {
         let mut server = Server::new();
+        let filtered = mock_filtered_comments(&mut server, &["parent"], &comments);
         let list = mock_comments(&mut server, comments);
         let create = server
             .mock("POST", format!("{MR_PATH}/comments").as_str())
@@ -415,8 +440,11 @@ fn reply_makes_no_writes_without_its_required_parent_or_root_data() {
         .assert()
         .code(1)
         .stdout("")
-        .stderr(contains(error));
+        .stderr(contains(error))
+        .stderr(contains("HTTP 203"))
+        .stderr(contains(format!("{}{MR_PATH}/comments/list", server.url())));
         list.assert();
+        filtered.assert();
         create.assert();
         put.assert();
     }
@@ -447,13 +475,185 @@ fn lists_comments_via_post_with_an_empty_filter() {
         .mock("POST", format!("{MR_PATH}/comments/list").as_str())
         .match_body(Matcher::Json(json!({})))
         .with_body("[]")
+        .expect(2)
         .create();
 
     mr_command(&server, &["comments", "list"])
         .assert()
         .success()
         .stdout("[]\n");
+    mr_command(&server, &["comments", "list"])
+        .args(["--output", "text"])
+        .assert()
+        .success()
+        .stdout("");
     list.assert();
+}
+
+#[test]
+fn lists_and_resolves_id_only_replies_and_preserves_the_api_json() {
+    let mut server = Server::new();
+    let data = json!([
+        {
+            "comment_biz_id": "root",
+            "content": "Root",
+            "resolved": false,
+            "child_comments_list": [
+                "hydrated", "id-only",
+                {"comment_biz_id": "flat", "author": {"name": "Stub"}}
+            ]
+        },
+        {"comment_biz_id": "flat", "author": {"name": "Full"}, "content": "Full comment"}
+    ]);
+    let list = mock_comments(&mut server, data.clone()).expect(3);
+    let filtered = mock_filtered_comments(
+        &mut server,
+        &["hydrated", "id-only"],
+        &json!([{"comment_biz_id": "hydrated", "author": {"name": "Ada"}, "content": "Fetched"}]),
+    );
+    let resolve = server
+        .mock("PUT", format!("{MR_PATH}/comments/root").as_str())
+        .match_body(Matcher::Json(json!({"content": "Root", "resolved": true})))
+        .with_body(r#"{"result":true}"#)
+        .create();
+
+    let output = mr_command(&server, &["comments", "list"])
+        .assert()
+        .success();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.get_output().stdout).unwrap(),
+        data
+    );
+
+    mr_command(&server, &["comments", "list"])
+        .args(["--output", "text"])
+        .assert()
+        .success()
+        .stdout(concat!(
+            "0\troot\tfalse\t-\tRoot\n",
+            "1\thydrated\tfalse\tAda\tFetched\n",
+            "1\tid-only\tfalse\t-\t\n",
+            "1\tflat\tfalse\tFull\tFull comment\n",
+        ));
+
+    mr_command(&server, &["comments", "resolve", "--comment-id", "id-only"])
+        .assert()
+        .success();
+    list.assert();
+    filtered.assert();
+    resolve.assert();
+}
+
+#[test]
+fn replies_to_an_id_reference_after_a_filtered_lookup_of_the_parent() {
+    let mut server = Server::new();
+    let list = mock_comments(
+        &mut server,
+        json!([{
+            "comment_biz_id": "root",
+            "content": CONTENT,
+            "resolved": true,
+            "child_comments_list": ["parent"]
+        }]),
+    );
+    let filtered = mock_filtered_comments(
+        &mut server,
+        &["parent"],
+        &json!([{
+            "comment_biz_id": "parent",
+            "comment_type": "GLOBAL_COMMENT",
+            "related_patchset": {"patchSetBizId": "parent-patch"}
+        }]),
+    );
+    let reply = server
+        .mock("POST", format!("{MR_PATH}/comments").as_str())
+        .match_body(Matcher::Json(json!({
+            "comment_type": "GLOBAL_COMMENT",
+            "content": "Follow-up",
+            "draft": false,
+            "parent_comment_biz_id": "parent",
+            "patchset_biz_id": "parent-patch",
+            "resolved": false
+        })))
+        .with_body(r#"{"comment_biz_id":"new-reply"}"#)
+        .create();
+    let reopen = server
+        .mock("PUT", format!("{MR_PATH}/comments/root").as_str())
+        .match_body(Matcher::Json(
+            json!({"content": CONTENT, "resolved": false}),
+        ))
+        .with_body(r#"{"result":true}"#)
+        .create();
+
+    mr_command(
+        &server,
+        &[
+            "comments",
+            "reply",
+            "--parent-comment-id",
+            "parent",
+            "--content",
+            "Follow-up",
+        ],
+    )
+    .assert()
+    .success();
+    list.assert();
+    filtered.assert();
+    reply.assert();
+    reopen.assert();
+}
+
+#[test]
+fn uses_one_thread_topology_for_display_and_resolution_with_conflicting_links() {
+    let mut server = Server::new();
+    let list = mock_comments(
+        &mut server,
+        json!([
+            {
+                "comment_biz_id": "root",
+                "content": "Root without resolution state",
+                "child_comments_list": [{
+                    "comment_biz_id": "parent",
+                    "content": "Parent",
+                    "resolved": true,
+                    "root_comment_biz_id": "other-root"
+                }]
+            },
+            {
+                "comment_biz_id": "nested",
+                "content": "Nested reply",
+                "parent_comment_biz_id": "parent",
+                "root_comment_biz_id": "other-root",
+                "resolved": false
+            },
+            {"comment_biz_id": "other-root", "content": "Other thread", "resolved": true}
+        ]),
+    )
+    .expect(2);
+    let resolve = server
+        .mock("PUT", format!("{MR_PATH}/comments/root").as_str())
+        .match_body(Matcher::Json(
+            json!({"content": "Root without resolution state", "resolved": true}),
+        ))
+        .with_body(r#"{"result":true}"#)
+        .create();
+
+    mr_command(&server, &["comments", "list"])
+        .args(["--output", "text"])
+        .assert()
+        .success()
+        .stdout(concat!(
+            "0\troot\tunknown\t-\tRoot without resolution state\n",
+            "1\tparent\tunknown\t-\tParent\n",
+            "2\tnested\tunknown\t-\tNested reply\n",
+            "0\tother-root\ttrue\t-\tOther thread\n",
+        ));
+    mr_command(&server, &["comments", "resolve", "--comment-id", "nested"])
+        .assert()
+        .success();
+    list.assert();
+    resolve.assert();
 }
 
 #[test]
@@ -522,6 +722,80 @@ fn lists_each_comment_with_depth_author_content_and_thread_resolution() {
         }
     }
     list.assert();
+}
+
+#[test]
+fn lists_and_resolves_comments_beyond_the_default_json_recursion_limit() {
+    let mut server = Server::new();
+    let depth = 256;
+    let mut body = format!("[{}", r#"{"child_comments_list":["#.repeat(depth));
+    body.push_str(r#"{"comment_biz_id":"deepest","content":"Deepest-reply"}"#);
+    for level in (0..depth).rev() {
+        body.push_str(&format!(
+            r#"],"comment_biz_id":"level-{level}","content":"Preserved","resolved":false}}"#
+        ));
+    }
+    body.push(']');
+    let list = server
+        .mock("POST", format!("{MR_PATH}/comments/list").as_str())
+        .match_body(Matcher::Json(json!({})))
+        .with_body(&body)
+        .expect(3)
+        .create();
+    let resolve = server
+        .mock("PUT", format!("{MR_PATH}/comments/level-0").as_str())
+        .match_body(Matcher::Json(
+            json!({"content": "Preserved", "resolved": true}),
+        ))
+        .with_body(r#"{"result":true}"#)
+        .create();
+
+    let output = mr_command(&server, &["comments", "list"])
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&output.get_output().stdout);
+    let compact = stdout
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect::<String>();
+    assert!(compact == body, "JSON changed at depth {depth}");
+    mr_command(&server, &["comments", "list"])
+        .args(["--output", "text"])
+        .assert()
+        .success()
+        .stdout(contains(format!(
+            "{depth}\tdeepest\tfalse\t-\tDeepest-reply"
+        )));
+    mr_command(&server, &["comments", "resolve", "--comment-id", "deepest"])
+        .assert()
+        .success();
+    list.assert();
+    resolve.assert();
+}
+
+#[test]
+fn reports_bad_list_responses_with_the_http_status_and_full_url() {
+    let deep_invalid_json = format!("[{}null{},{{\"x\":}}]", "[".repeat(8000), "]".repeat(8000));
+    for (body, error) in [
+        ("{}", "expected a comment array"),
+        (deep_invalid_json.as_str(), "Failed to parse comment JSON"),
+    ] {
+        let mut server = Server::new();
+        let list = server
+            .mock("POST", format!("{MR_PATH}/comments/list").as_str())
+            .match_body(Matcher::Json(json!({})))
+            .with_status(202)
+            .with_body(body)
+            .create();
+        mr_command(&server, &["comments", "list"])
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(contains("HTTP 202"))
+            .stderr(contains(format!("{}{MR_PATH}/comments/list", server.url())))
+            .stderr(contains(error));
+        list.assert();
+    }
 }
 
 #[test]
