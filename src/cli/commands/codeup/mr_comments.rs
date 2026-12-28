@@ -53,7 +53,23 @@ async fn with_thread_lookup<T>(
             ))
         })?;
     threads.extend(&filtered.0);
-    prepare(&threads).map_err(|error| filtered_response.error(error))
+    let error = match prepare(&threads) {
+        Ok(prepared) => return Ok(prepared),
+        Err(error) => error,
+    };
+    let Some(root_id) = threads.missing_declared_root(id) else {
+        return Err(filtered_response.error(error));
+    };
+    let (root_response, root_data) =
+        list(client, path, &[root_id])
+            .await
+            .map_err(|lookup_error| {
+                filtered_response.error(format!(
+                    "{error}. Root comment lookup failed: {lookup_error}"
+                ))
+            })?;
+    threads.extend(&root_data.0);
+    prepare(&threads).map_err(|error| root_response.error(error))
 }
 
 pub(super) async fn print_list(
@@ -65,20 +81,32 @@ pub(super) async fn print_list(
     if *format == OutputFormat::Json {
         return output::print_deep_json(&data.0);
     }
-    let mut threads = CommentThreads::default();
-    threads.extend(&data.0);
-    let incomplete = threads.incomplete_ids();
-    let filtered;
-    if !incomplete.is_empty() {
+    let mut responses = vec![data];
+    let mut requested = HashSet::new();
+    loop {
+        let mut threads = CommentThreads::default();
+        for response in &responses {
+            threads.extend(&response.0);
+        }
+        let incomplete: Vec<_> = threads
+            .incomplete_ids()
+            .filter(|&id| !requested.contains(id))
+            .collect();
+        if incomplete.is_empty() {
+            return print_rows(&threads, format);
+        }
+        requested.extend(incomplete.iter().map(|&id| id.to_owned()));
         match list(client, path, &incomplete).await {
-            Ok((_, data)) => {
-                filtered = data;
-                threads.extend(&filtered.0);
+            Ok((_, data)) => responses.push(data),
+            Err(error) => {
+                log::debug!("Filtered comment lookup failed: {error}");
+                return print_rows(&threads, format);
             }
-            Err(error) => log::debug!("Filtered comment lookup failed: {error}"),
         }
     }
+}
 
+fn print_rows(threads: &CommentThreads<'_>, format: &OutputFormat) -> Result<()> {
     let mut lines = Vec::new();
     let mut table = Vec::new();
     for row in threads.rows() {
@@ -359,17 +387,12 @@ impl<'a> CommentThreads<'a> {
         }
     }
 
-    fn incomplete_ids(&self) -> Vec<&'a str> {
-        self.order
-            .iter()
-            .copied()
-            .filter(|id| {
-                let comment = &self.comments[id];
-                self.enclosing_parents.contains_key(id)
-                    && comment.content().is_none()
-                    && comment.author().is_none()
-            })
-            .collect()
+    fn incomplete_ids(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.order.iter().copied().filter(|id| {
+            let comment = &self.comments[id];
+            self.enclosing_parents.contains_key(id)
+                && (comment.content().is_none() || comment.author().is_none())
+        })
     }
 
     fn comment(&self, id: &str) -> LookupResult<(&'a str, &Comment<'a>)> {
@@ -384,14 +407,23 @@ impl<'a> CommentThreads<'a> {
         let parent = comment
             .read(|data| nonempty_string(&data["parent_comment_biz_id"]))
             .or_else(|| self.enclosing_parents.get(id).copied());
-        let root = comment
-            .read(|data| nonempty_string(&data["root_comment_biz_id"]))
-            .filter(|root| *root != id);
         // Preserve the immediate comment hierarchy whenever its parent is present.
         parent
             .filter(|id| self.comments.contains_key(id))
-            .or(root)
+            .or_else(|| self.declared_root(id))
             .or(parent)
+    }
+
+    fn declared_root(&self, id: &str) -> Option<&'a str> {
+        self.comments
+            .get(id)?
+            .read(|data| nonempty_string(&data["root_comment_biz_id"]))
+            .filter(|root| *root != id)
+    }
+
+    fn missing_declared_root(&self, id: &str) -> Option<&'a str> {
+        let root = self.declared_root(id)?;
+        (self.parent(id) == Some(root) && !self.comments.contains_key(root)).then_some(root)
     }
 
     fn root(&self, id: &str) -> LookupResult<(&'a str, &Comment<'a>)> {

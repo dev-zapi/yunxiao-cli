@@ -193,10 +193,11 @@ fn update_reports_a_completed_child_edit_when_root_resolution_fails() {
 #[test]
 fn rejects_missing_thread_lookup_data_before_any_update() {
     let cases = [
-        (json!([]), "Comment child was not found"),
+        (json!([]), "Comment child was not found", 0),
         (
             json!([{"comment_biz_id": "child", "root_comment_biz_id": "missing-root"}]),
             "Could not find the thread root for comment child",
+            2,
         ),
         (
             json!([{
@@ -204,11 +205,14 @@ fn rejects_missing_thread_lookup_data_before_any_update() {
                 "child_comments_list": [{"comment_biz_id": "child"}]
             }]),
             "Root comment root has no content to preserve",
+            0,
         ),
     ];
-    for (comments, error) in cases {
+    for (comments, error, root_lookups) in cases {
         let mut server = Server::new();
         let filtered = mock_filtered_comments(&mut server, &["child"], &comments).expect(2);
+        let root =
+            mock_filtered_comments(&mut server, &["missing-root"], &json!([])).expect(root_lookups);
         let list = mock_comments(&mut server, comments).expect(2);
         let put = server.mock("PUT", Matcher::Any).expect(0).create();
         let url = format!("{}{MR_PATH}/comments/list", server.url());
@@ -239,8 +243,37 @@ fn rejects_missing_thread_lookup_data_before_any_update() {
         .stderr(contains(&url));
         list.assert();
         filtered.assert();
+        root.assert();
         put.assert();
     }
+}
+
+#[test]
+fn resolves_a_root_discovered_by_the_filtered_comment_lookup() {
+    let mut server = Server::new();
+    let list = mock_comments(&mut server, json!([]));
+    let child = mock_filtered_comments(
+        &mut server,
+        &["child"],
+        &json!([{"comment_biz_id": "child", "root_comment_biz_id": "root"}]),
+    );
+    let root = mock_filtered_comments(
+        &mut server,
+        &["root"],
+        &json!([{"comment_biz_id": "root", "content": CONTENT}]),
+    );
+    let resolve = server
+        .mock("PUT", format!("{MR_PATH}/comments/root").as_str())
+        .match_body(Matcher::Json(json!({"content": CONTENT, "resolved": true})))
+        .with_body(r#"{"result":true}"#)
+        .create();
+    mr_command(&server, &["comments", "resolve", "--comment-id", "child"])
+        .assert()
+        .success();
+    list.assert();
+    child.assert();
+    root.assert();
+    resolve.assert();
 }
 
 #[test]
@@ -500,6 +533,8 @@ fn lists_and_resolves_id_only_replies_and_preserves_the_api_json() {
             "resolved": false,
             "child_comments_list": [
                 "hydrated", "id-only",
+                {"comment_biz_id": "needs-content", "author": {"name": "Tom"}},
+                {"comment_biz_id": "needs-author", "content": "Existing body"},
                 {"comment_biz_id": "flat", "author": {"name": "Stub"}}
             ]
         },
@@ -508,8 +543,22 @@ fn lists_and_resolves_id_only_replies_and_preserves_the_api_json() {
     let list = mock_comments(&mut server, data.clone()).expect(3);
     let filtered = mock_filtered_comments(
         &mut server,
-        &["hydrated", "id-only"],
-        &json!([{"comment_biz_id": "hydrated", "author": {"name": "Ada"}, "content": "Fetched"}]),
+        &["hydrated", "id-only", "needs-content", "needs-author"],
+        &json!([
+            {
+                "comment_biz_id": "hydrated",
+                "author": {"name": "Ada"},
+                "content": "Fetched",
+                "child_comments_list": ["deep-reply"]
+            },
+            {"comment_biz_id": "needs-content", "content": "Fetched body"},
+            {"comment_biz_id": "needs-author", "author": {"name": "Lee"}}
+        ]),
+    );
+    let nested = mock_filtered_comments(
+        &mut server,
+        &["deep-reply"],
+        &json!([{"comment_biz_id": "deep-reply", "author": {"name": "Ivy"}, "content": "Nested"}]),
     );
     let resolve = server
         .mock("PUT", format!("{MR_PATH}/comments/root").as_str())
@@ -532,7 +581,10 @@ fn lists_and_resolves_id_only_replies_and_preserves_the_api_json() {
         .stdout(concat!(
             "0\troot\tfalse\t-\tRoot\n",
             "1\thydrated\tfalse\tAda\tFetched\n",
+            "2\tdeep-reply\tfalse\tIvy\tNested\n",
             "1\tid-only\tfalse\t-\t\n",
+            "1\tneeds-content\tfalse\tTom\tFetched body\n",
+            "1\tneeds-author\tfalse\tLee\tExisting body\n",
             "1\tflat\tfalse\tFull\tFull comment\n",
         ));
 
@@ -541,6 +593,7 @@ fn lists_and_resolves_id_only_replies_and_preserves_the_api_json() {
         .success();
     list.assert();
     filtered.assert();
+    nested.assert();
     resolve.assert();
 }
 
@@ -615,6 +668,7 @@ fn uses_one_thread_topology_for_display_and_resolution_with_conflicting_links() 
                 "content": "Root without resolution state",
                 "child_comments_list": [{
                     "comment_biz_id": "parent",
+                "author": {"name": "Reviewer"},
                     "content": "Parent",
                     "resolved": true,
                     "root_comment_biz_id": "other-root"
@@ -645,7 +699,7 @@ fn uses_one_thread_topology_for_display_and_resolution_with_conflicting_links() 
         .success()
         .stdout(concat!(
             "0\troot\tunknown\t-\tRoot without resolution state\n",
-            "1\tparent\tunknown\t-\tParent\n",
+            "1\tparent\tunknown\tReviewer\tParent\n",
             "2\tnested\tunknown\t-\tNested reply\n",
             "0\tother-root\ttrue\t-\tOther thread\n",
         ));
@@ -728,8 +782,13 @@ fn lists_each_comment_with_depth_author_content_and_thread_resolution() {
 fn lists_and_resolves_comments_beyond_the_default_json_recursion_limit() {
     let mut server = Server::new();
     let depth = 256;
-    let mut body = format!("[{}", r#"{"child_comments_list":["#.repeat(depth));
-    body.push_str(r#"{"comment_biz_id":"deepest","content":"Deepest-reply"}"#);
+    let mut body = format!(
+        "[{}",
+        r#"{"author":{"name":"Reviewer"},"child_comments_list":["#.repeat(depth)
+    );
+    body.push_str(
+        r#"{"author":{"name":"Reviewer"},"comment_biz_id":"deepest","content":"Deepest-reply"}"#,
+    );
     for level in (0..depth).rev() {
         body.push_str(&format!(
             r#"],"comment_biz_id":"level-{level}","content":"Preserved","resolved":false}}"#
@@ -764,7 +823,7 @@ fn lists_and_resolves_comments_beyond_the_default_json_recursion_limit() {
         .assert()
         .success()
         .stdout(contains(format!(
-            "{depth}\tdeepest\tfalse\t-\tDeepest-reply"
+            "{depth}\tdeepest\tfalse\tReviewer\tDeepest-reply"
         )));
     mr_command(&server, &["comments", "resolve", "--comment-id", "deepest"])
         .assert()
