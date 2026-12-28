@@ -69,10 +69,12 @@
 | `yunxiao codeup mr labels list` | 查看合并请求标签 |
 | `yunxiao codeup mr labels attach` | 关联标签到合并请求 |
 | `yunxiao codeup mr tree` | 查看变更文件树 |
-| `yunxiao codeup mr comments list` | 查看评论 |
-| `yunxiao codeup mr comments create` | 创建评论 |
-| `yunxiao codeup mr comments update` | 更新评论 |
-| `yunxiao codeup mr comments delete` | 删除评论 |
+| `yunxiao codeup mr comments list` | 查看评论线程 |
+| `yunxiao codeup mr comments create` | 创建顶层评论 |
+| `yunxiao codeup mr comments reply` | 回复线程中的评论 |
+| `yunxiao codeup mr comments resolve` | 将整条评论线程标为已解决 |
+| `yunxiao codeup mr comments update` | 编辑评论或设置线程的解决状态 |
+| `yunxiao codeup mr comments delete` | 删除指定评论 |
 | `yunxiao codeup mr patchsets` | 查看 Patchset 列表 |
 
 ### 文件管理
@@ -852,20 +854,27 @@ yunxiao codeup mr tree --repo-id <REPO_ID> --mr-id <MR_ID> --from-patchset <BASE
 ## 管理合并请求评论
 
 ```bash
-yunxiao codeup mr comments list --repo-id <REPO_ID> --mr-id <MR_ID> --org-id <ORG_ID>
+yunxiao codeup mr comments list --repo-id <REPO_ID> --mr-id <MR_ID> --org-id <ORG_ID> --output table
 yunxiao codeup mr comments create --repo-id <REPO_ID> --mr-id <MR_ID> --content <CONTENT> --org-id <ORG_ID>
 yunxiao codeup mr comments create --repo-id <REPO_ID> --mr-id <MR_ID> --org-id <ORG_ID> \
   --content <CONTENT> --file-path /docs/guide.md --line-number 1 \
   --from-patchset <BASE_PATCHSET_ID> --to-patchset <HEAD_PATCHSET_ID> --patchset-id <HEAD_PATCHSET_ID>
+yunxiao codeup mr comments reply --repo-id <REPO_ID> --mr-id <MR_ID> --org-id <ORG_ID> \
+  --parent-comment-id <COMMENT_ID> --content <CONTENT>
+yunxiao codeup mr comments resolve --repo-id <REPO_ID> --mr-id <MR_ID> --comment-id <COMMENT_ID> --org-id <ORG_ID>
 yunxiao codeup mr comments update --repo-id <REPO_ID> --mr-id <MR_ID> --comment-id <COMMENT_ID> --content <CONTENT> --resolved true --org-id <ORG_ID>
 yunxiao codeup mr comments delete --repo-id <REPO_ID> --mr-id <MR_ID> --comment-id <COMMENT_ID> --org-id <ORG_ID>
 ```
 
 普通评论默认关联 `versionNo` 最大的 `MERGE_SOURCE` 版本，也可通过 `--patchset-id` 指定版本。行内评论须同时提供文件路径、正整数行号、对比起点和终点版本 ID，以及 `--patchset-id`。`--patchset-id` 取所评论一侧的版本 ID，新增行取 `--to-patchset`，删除行取 `--from-patchset`。
 
-`comments create` 发布未解决的评论。成功响应的 `comment_biz_id` 可传给 `comments update` 或 `comments delete`。多行正文可通过 `--content "$(cat comment.md)"` 作为一个参数传入。
+`comments list --output json` 保留 API 返回的评论结构。表格、纯文本（`text`）和 Markdown 按线程顺序逐条显示评论 ID、深度、线程解决状态、作者和正文。根评论的深度为 0。
 
-`comments update` 的 `--content` 和 `--resolved` 至少传入一个。
+`comments create` 发布未解决的顶层评论。`comments reply --parent-comment-id` 接受根评论或回复的 ID，并继承父评论的类型、版本和行内位置。回复默认重新打开已解决的线程，可加 `--keep-resolved` 保留已解决状态。创建响应的 `comment_biz_id` 可用于后续评论操作。多行正文可通过 `--content "$(cat comment.md)"` 传入。
+
+`comments resolve --comment-id` 接受线程内任意评论的 ID，并保留根评论的正文。`comments update` 至少需要 `--content` 或 `--resolved` 之一。`--content` 编辑指定评论，`--resolved true` 和 `--resolved false` 分别解决或重新打开整条线程。同时编辑回复并设置线程状态时，CLI 先编辑回复。若后续线程状态更新失败，错误会指出正文已更新。
+
+`comments delete` 只向指定评论 ID 发送一次删除请求。
 
 ---
 

@@ -14,6 +14,8 @@ use crate::config::types::OutputFormat;
 use crate::error::Result;
 use crate::output;
 
+mod mr_comments;
+
 /// Arguments for the `codeup` subcommand.
 #[derive(Debug, Args)]
 pub struct CodeupArgs {
@@ -875,13 +877,17 @@ pub struct MrCommentsArgs {
 /// MR comment operations.
 #[derive(Debug, Subcommand)]
 pub enum MrCommentsCmds {
-    /// List comments on a merge request.
+    /// List comment threads (nested JSON or one row per comment).
     List(MrCommentsListArgs),
-    /// Add a comment to a merge request.
+    /// Add a top-level comment to a merge request.
     Create(MrCommentsCreateArgs),
+    /// Reply to a comment or nested reply.
+    Reply(MrCommentsReplyArgs),
+    /// Resolve the thread containing a comment.
+    Resolve(MrCommentsResolveArgs),
     /// Update a comment on a merge request.
     Update(MrCommentsUpdateArgs),
-    /// Delete a comment from a merge request.
+    /// Delete the specified comment.
     Delete(MrCommentsDeleteArgs),
 }
 
@@ -925,6 +931,40 @@ pub struct MrCommentsCreateArgs {
     pub to_patchset_id: Option<String>,
 }
 
+/// Arguments for `codeup mr comments reply`.
+#[derive(Debug, Args)]
+pub struct MrCommentsReplyArgs {
+    /// Repository ID or full path.
+    #[arg(long)]
+    pub repo_id: String,
+    /// Merge request number (localId within the repository).
+    #[arg(long)]
+    pub mr_id: String,
+    /// Parent comment ID. The reply inherits its type, patchset, and inline location.
+    #[arg(long)]
+    pub parent_comment_id: String,
+    /// Reply content.
+    #[arg(long)]
+    pub content: String,
+    /// Keep a resolved thread resolved. By default a reply reopens it.
+    #[arg(long)]
+    pub keep_resolved: bool,
+}
+
+/// Arguments for `codeup mr comments resolve`.
+#[derive(Debug, Args)]
+pub struct MrCommentsResolveArgs {
+    /// Repository ID or full path.
+    #[arg(long)]
+    pub repo_id: String,
+    /// Merge request number (localId within the repository).
+    #[arg(long)]
+    pub mr_id: String,
+    /// ID of the root comment or any reply in the thread.
+    #[arg(long)]
+    pub comment_id: String,
+}
+
 /// Arguments for `codeup mr comments update`.
 #[derive(Debug, Args)]
 pub struct MrCommentsUpdateArgs {
@@ -937,10 +977,10 @@ pub struct MrCommentsUpdateArgs {
     /// Comment biz ID.
     #[arg(long = "comment-id")]
     pub comment_id: String,
-    /// New comment content.
+    /// New content for the specified comment.
     #[arg(long)]
     pub content: Option<String>,
-    /// Mark the comment thread resolved or unresolved.
+    /// Set resolution on the thread root. Pass true or false.
     #[arg(long)]
     pub resolved: Option<bool>,
 }
@@ -1132,12 +1172,7 @@ fn build_mr_labels_attach_body(l: &MrLabelsAttachArgs) -> Result<serde_json::Val
 }
 
 fn build_mr_comment_create_body(c: &MrCommentsCreateArgs) -> Result<serde_json::Value> {
-    require_non_empty_text(&c.content, "--content")?;
-    if c.content.chars().count() > 65_535 {
-        return Err(crate::error::CliError::Config(
-            "--content cannot exceed 65535 characters".into(),
-        ));
-    }
+    mr_comments::validate_new_content(&c.content)?;
     let mut body = json!({
         "comment_type": "GLOBAL_COMMENT",
         "content": c.content,
@@ -1178,22 +1213,6 @@ fn build_mr_comment_create_body(c: &MrCommentsCreateArgs) -> Result<serde_json::
             ));
         }
     }
-    Ok(body)
-}
-
-fn build_mr_comment_update_body(c: &MrCommentsUpdateArgs) -> Result<serde_json::Value> {
-    let mut body = json!({});
-    if let Some(ref content) = c.content {
-        require_non_empty_text(content, "--content")?;
-        body["content"] = json!(content);
-    }
-    if let Some(resolved) = c.resolved {
-        body["resolved"] = json!(resolved);
-    }
-    require_non_empty_body(
-        &body,
-        "comments update requires at least one of --content or --resolved",
-    )?;
     Ok(body)
 }
 
@@ -2185,9 +2204,16 @@ async fn exec_mr(
         MrCmds::Comments(c) => match &c.command {
             MrCommentsCmds::List(l) => {
                 let path = mr_path(oid, &l.repo_id, &l.mr_id);
-                let data = client
-                    .post(&format!("{path}/comments/list"), &json!({}))
-                    .await?;
+                mr_comments::print_list(client, &path, format).await?;
+            }
+            MrCommentsCmds::Resolve(r) => {
+                let path = mr_path(oid, &r.repo_id, &r.mr_id);
+                let data = mr_comments::resolve(client, &path, &r.comment_id).await?;
+                output::print_output(&data, format)?;
+            }
+            MrCommentsCmds::Reply(r) => {
+                let path = mr_path(oid, &r.repo_id, &r.mr_id);
+                let data = mr_comments::reply(client, &path, r).await?;
                 output::print_output(&data, format)?;
             }
             MrCommentsCmds::Create(cr) => {
@@ -2208,32 +2234,20 @@ async fn exec_mr(
                 output::print_output(&data, format)?;
             }
             MrCommentsCmds::Update(u) => {
-                let body = build_mr_comment_update_body(u)?;
-                let data = client
-                    .put(
-                        &format!(
-                            "/oapi/v1/codeup/organizations/{oid}/repositories/{}/changeRequests/{}/comments/{}",
-                            encode_path_segment(&u.repo_id),
-                            u.mr_id,
-                            u.comment_id
-                        ),
-                        &body,
-                    )
-                    .await?;
+                let path = mr_path(oid, &u.repo_id, &u.mr_id);
+                let data = mr_comments::update(
+                    client,
+                    &path,
+                    &u.comment_id,
+                    u.content.as_deref(),
+                    u.resolved,
+                )
+                .await?;
                 output::print_output(&data, format)?;
             }
             MrCommentsCmds::Delete(d) => {
-                let data = client
-                    .delete(
-                        &format!(
-                            "/oapi/v1/codeup/organizations/{oid}/repositories/{}/changeRequests/{}/comments/{}",
-                            encode_path_segment(&d.repo_id),
-                            d.mr_id,
-                            d.comment_id
-                        ),
-                        &[],
-                    )
-                    .await?;
+                let path = mr_path(oid, &d.repo_id, &d.mr_id);
+                let data = mr_comments::delete(client, &path, &d.comment_id).await?;
                 output::print_output(&data, format)?;
             }
         },
@@ -2433,22 +2447,6 @@ mod tests {
         let body = build_mr_labels_attach_body(&args).unwrap();
 
         assert_eq!(body["label_id_list"], json!(["bug", "urgent"]));
-    }
-
-    #[test]
-    fn build_mr_comment_update_body_allows_resolve_only() {
-        let args = MrCommentsUpdateArgs {
-            repo_id: "2813489".into(),
-            mr_id: "12".into(),
-            comment_id: "comment-1".into(),
-            content: None,
-            resolved: Some(true),
-        };
-
-        let body = build_mr_comment_update_body(&args).unwrap();
-
-        assert_eq!(body["resolved"], true);
-        assert!(body.get("content").is_none());
     }
 
     #[test]

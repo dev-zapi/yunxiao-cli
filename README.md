@@ -136,6 +136,16 @@ yunxiao-cli projex workitems flow --space-id <PROJECT_ID> --type-id <TYPE_ID>
 | `completion` | Shell 补全脚本生成 |
 | `budget` | 💰 成本追踪与预算管理 |
 
+### 合并请求评论线程
+
+```bash
+yunxiao-cli codeup mr comments list --repo-id <REPO_ID> --mr-id <MR_ID> --output table
+yunxiao-cli codeup mr comments reply --repo-id <REPO_ID> --mr-id <MR_ID> --parent-comment-id <COMMENT_ID> --content "已更新测试"
+yunxiao-cli codeup mr comments resolve --repo-id <REPO_ID> --mr-id <MR_ID> --comment-id <COMMENT_ID>
+```
+
+`reply` 可回复根评论或任意层级的回复。它继承父评论的类型、版本和行内位置，默认重新打开已解决的线程。加上 `--keep-resolved` 可保留已解决状态。`resolve` 接受线程中任意评论的 ID，并保留根评论的正文。[评论命令用法](skills/yunxiao-cli/commands/codeup.md#管理合并请求评论)
+
 ## 💰 预算管理
 
 追踪和管理您的云效资源成本：

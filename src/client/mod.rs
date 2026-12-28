@@ -189,6 +189,31 @@ impl ApiClient {
 
     /// Perform a PUT request with a JSON body.
     pub async fn put(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
+        let resp = self.send_put(path, body).await?;
+        self.handle_response(resp).await
+    }
+
+    /// Perform a PUT and surface an explicit business-level failure in its response.
+    pub(crate) async fn put_checking_result(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let resp = self.send_put(path, body).await?;
+        let status = resp.status();
+        let url = resp.url().to_string();
+        let data = self.handle_response(resp).await?;
+        if data["result"] == false || data["success"] == false {
+            return Err(CliError::ApiResponse(ApiError::from_response(
+                &data.to_string(),
+                status.as_u16(),
+                &url,
+            )));
+        }
+        Ok(data)
+    }
+
+    async fn send_put(&self, path: &str, body: &serde_json::Value) -> Result<Response> {
         let url = format!("{}{}", self.base_url, path);
         debug!("PUT {}", url);
         debug!("Request body: {}", body);
@@ -202,7 +227,7 @@ impl ApiClient {
             .send()
             .await?;
 
-        self.handle_response(resp).await
+        Ok(resp)
     }
 
     /// Perform a DELETE request.
