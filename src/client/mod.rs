@@ -86,6 +86,18 @@ pub struct ApiResponse {
     pub body: serde_json::Value,
 }
 
+/// Context for endpoints that decode their own response bodies.
+pub(crate) struct ResponseContext {
+    status: reqwest::StatusCode,
+    url: String,
+}
+
+impl ResponseContext {
+    pub(crate) fn error(&self, message: impl std::fmt::Display) -> CliError {
+        CliError::Api(format!("HTTP {} from {}: {message}", self.status, self.url))
+    }
+}
+
 impl ApiClient {
     /// Create a new API client.
     ///
@@ -160,6 +172,29 @@ impl ApiClient {
         self.handle_response(resp).await
     }
 
+    /// Perform a POST for an endpoint that decodes its own JSON response.
+    pub(crate) async fn post_text_with_context(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<(ResponseContext, String)> {
+        let resp = self.send_post(path, body).await?;
+        let context = ResponseContext {
+            status: resp.status(),
+            url: resp.url().to_string(),
+        };
+        if !context.status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(CliError::ApiResponse(ApiError::from_response(
+                &text,
+                context.status.as_u16(),
+                &context.url,
+            )));
+        }
+        let text = resp.text().await.map_err(|error| context.error(error))?;
+        Ok((context, text))
+    }
+
     /// Perform a POST and require a nonempty resource ID in its JSON response.
     pub(crate) async fn post_requiring_id(
         &self,
@@ -189,6 +224,31 @@ impl ApiClient {
 
     /// Perform a PUT request with a JSON body.
     pub async fn put(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
+        let resp = self.send_put(path, body).await?;
+        self.handle_response(resp).await
+    }
+
+    /// Perform a PUT and surface an explicit business-level failure in its response.
+    pub(crate) async fn put_checking_result(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let resp = self.send_put(path, body).await?;
+        let status = resp.status();
+        let url = resp.url().to_string();
+        let data = self.handle_response(resp).await?;
+        if data["result"] == false || data["success"] == false {
+            return Err(CliError::ApiResponse(ApiError::from_response(
+                &data.to_string(),
+                status.as_u16(),
+                &url,
+            )));
+        }
+        Ok(data)
+    }
+
+    async fn send_put(&self, path: &str, body: &serde_json::Value) -> Result<Response> {
         let url = format!("{}{}", self.base_url, path);
         debug!("PUT {}", url);
         debug!("Request body: {}", body);
@@ -202,7 +262,7 @@ impl ApiClient {
             .send()
             .await?;
 
-        self.handle_response(resp).await
+        Ok(resp)
     }
 
     /// Perform a DELETE request.

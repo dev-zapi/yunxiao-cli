@@ -1,6 +1,6 @@
 ---
 name: yunxiao-cli
-description: 云效命令行工具。用于查询云效数据、管理项目、操作代码仓库、触发流水线或查看测试结果。务必在用户提及云效、阿里云DevOps、项目管理、代码仓库、流水线、工作项、迭代、版本、测试、制品库、需求、任务、缺陷、工时、标签、合并请求、分支等关键词时触发此技能，即使用户未明确提及"yunxiao"或"CLI"。适用于Agent编程与自动化脚本场景。
+description: 云效命令行工具。用于查询云效数据、管理项目、操作代码仓库、处理合并请求评论、触发流水线或查看测试结果。务必在用户提及云效、阿里云DevOps、项目管理、代码仓库、流水线、工作项、迭代、版本、测试、制品库、需求、任务、缺陷、工时、标签、合并请求、评审评论、分支等关键词时触发此技能，即使用户未明确提及"yunxiao"或"CLI"。适用于Agent编程与自动化脚本场景。
 cli_version: ">=0.1.0"
 ---
 
@@ -195,6 +195,8 @@ type_id            [workitems get] (支持 --workitem-id 或 -n 业务编号)
 | `status_id` | `yunxiao projex workitems flow --space-id <SPACE_ID> --type-id <TYPE_ID>` |
 | `user_id` | `yunxiao org members search <NAME_OR_EMAIL> --org-id <ORG_ID>`，使用返回的 `userId` |
 | `repo_id` | `yunxiao codeup repos list --org-id <ORG_ID>` |
+| `mr_id` | `yunxiao codeup mr list --repo-id <REPO_ID> --output json`，取仓库内的 MR 编号 `localId` |
+| `comment_biz_id` | `yunxiao codeup mr comments list --repo-id <REPO_ID> --mr-id <MR_ID> --output json`，在评论树中定位目标评论 |
 | `pipeline_id` | `yunxiao flow pipelines list --org-id <ORG_ID>` |
 
 ### 5. 参数风格差异
@@ -276,7 +278,7 @@ yunxiao codeup mr create --repo-id $REPO_ID --source feature/new --target main -
 | 模块 | 说明 | 文档 |
 |------|------|------|
 | projex | 项目、工作项、迭代、版本、工时、标签 | [projex.md](./commands/projex.md) |
-| codeup | 仓库、代码组、分支、合并请求、文件 | [codeup.md](./commands/codeup.md) |
+| codeup | 仓库、代码组、分支、合并请求、评审评论、文件 | [codeup.md](./commands/codeup.md) · [管理合并请求评论](./commands/codeup.md#管理合并请求评论) |
 | flow | 流水线、运行、日志及资源查询 | [flow.md](./commands/flow.md)；查询接口详见 [flow-query.md](./commands/flow-query.md) |
 | org | 组织、成员 | [org.md](./commands/org.md) |
 | appstack | 应用交付 | [appstack.md](./commands/appstack.md) |

@@ -6,6 +6,8 @@
 use crate::config::types::OutputFormat;
 use crate::error::Result;
 use comfy_table::{Cell, ContentArrangement, Table};
+use serde::Serialize;
+use std::io::{self, Write};
 
 /// Print `data` to stdout in the requested format.
 ///
@@ -23,6 +25,15 @@ pub fn print_output(data: &serde_json::Value, format: &OutputFormat) -> Result<(
 fn print_json(data: &serde_json::Value) -> Result<()> {
     let formatted = serde_json::to_string_pretty(data)?;
     println!("{formatted}");
+    Ok(())
+}
+
+/// Stream pretty JSON for responses parsed without a recursion limit.
+pub(crate) fn print_deep_json(data: &serde_json::Value) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    let mut serializer = serde_json::Serializer::pretty(&mut stdout);
+    data.serialize(serde_stacker::Serializer::new(&mut serializer))?;
+    writeln!(stdout)?;
     Ok(())
 }
 
