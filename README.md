@@ -116,7 +116,12 @@ yunxiao-cli projex workitems fields --space-id <PROJECT_ID> --type-id <TYPE_ID>
 
 # 查看工作项工作流
 yunxiao-cli projex workitems flow --space-id <PROJECT_ID> --type-id <TYPE_ID>
+
+# 将工作项转换为同类别下已启用的另一个类型
+yunxiao-cli projex workitems convert --space-id <PROJECT_ID> --workitem-id <WORKITEM_ID> --type-id <TARGET_TYPE_ID> --output json
 ```
+
+工作项类型转换的前置检查、回读输出和错误处理见命令手册。[转换工作项类型](skills/yunxiao-cli/commands/projex.md#转换工作项类型)
 
 ## 📋 命令列表
 

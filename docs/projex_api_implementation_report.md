@@ -31,7 +31,7 @@
 | ListWorkitems | 获取工作项列表 | ✅ 已实现 | `projex workitems search` |
 | GetWorkItemInfo | 获取工作项信息 | ✅ 已实现 | `projex workitems get` |
 | CreateWorkitem | 创建工作项 | ✅ 已实现 | `projex workitems create` |
-| UpdateWorkItem | 更新工作项 | ✅ 已实现 | `projex workitems update` |
+| UpdateWorkItem | 更新工作项 | ✅ 已实现 | `projex workitems update`、`projex workitems convert`（同类别类型转换） |
 | ListProjectWorkitemTypes | 获取项目工作项类型 | ✅ 已实现 | `projex workitems types` |
 | GetWorkitemCommentList | 获取工作项评论列表 | ✅ 已实现 | `projex workitems comments list` |
 | CreateWorkitemComment | 创建工作项评论 | ✅ 已实现 | `projex workitems comments create` |
@@ -56,7 +56,7 @@
 | ListWorkitemEstimate | 获取工作项预估 | ❌ **未实现** | 需补充 |
 | GetWorkitemFile | 获取工作项文件 | ❌ **未实现** | 需补充 |
 
-**平台未开放**：修改工作项类型没有对应的 OpenAPI。同类别转换通过 `UpdateWorkitem` 上未文档化的 `workitemType` key 实现，命令是 `projex workitems convert`；跨类别转换会让 `categoryId` 不同步，CLI 不支持，只能在网页端操作。详见 [调研记录](research/workitem-type-conversion.md)。
+同类别类型转换通过 `UpdateWorkitem` 上未文档化的 `workitemType` key 实现，命令是 `projex workitems convert`。CLI 在类型写入前校验目标，写入后核对回读结果并输出工作项详情。跨类别转换请到网页端操作，以便平台同步 `categoryId`。检查条件和失败处理见命令手册，API 实测结果见调研记录。[转换工作项类型](../skills/yunxiao-cli/commands/projex.md#转换工作项类型) · [调研记录](research/workitem-type-conversion.md)
 
 ---
 

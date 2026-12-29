@@ -1,8 +1,10 @@
 # 项目协作命令手册
 
 **文档版本**: v2.1  
-**对应 CLI 版本**: v0.5.0+  
-**更新日期**: 2025-05-10  
+**对应实现** 为仓库当前源码（包含 `workitems convert`）
+
+**更新日期** 2026-12-29
+
 **适用范围**: Agent 编程与自动化脚本
 
 `yunxiao projex` 命令用于管理项目、项目集、工作项、迭代、版本、工时和标签。
@@ -68,7 +70,7 @@ type_id            [workitems get]
 |--------|---------|
 | `project_id` (space_id) | `projects search --keyword <kw>` |
 | `workitem_id` | `workitems search --space-id <SPACE_ID>` |
-| `type_id` | `workitems types --space-id <SPACE_ID>` |
+| `type_id` | `workitems types --space-id <SPACE_ID> --category <CATEGORY>`（项目内已启用的类型） |
 | `sprint_id` | `sprints list --space-id <SPACE_ID>` |
 | `version_id` | `versions list --space-id <SPACE_ID>` |
 | `label_id` | `labels list --space-id <SPACE_ID>` |
@@ -544,7 +546,7 @@ yunxiao projex workitems create --space-id <PROJECT_ID> --type-id <TYPE_ID> --su
 |------|------|------|
 | `--org-id` | 组织 ID | 是 |
 | `--space-id` | 项目 ID | 是 |
-| `--type-id` | 工作项类型 ID。通过 `yunxiao projex workitems types --space-id <SPACE_ID>` 获取 | 是 |
+| `--type-id` | 工作项类型 ID。通过 `yunxiao projex workitems types --space-id <SPACE_ID> --category <CATEGORY>` 获取项目内已启用的类型 | 是 |
 | `--subject` | 标题 | 是 |
 | `--assignee` | 负责人 Account User `userId`（不是组织成员 `id`） | 否 |
 | `--sprint-id` | 迭代 ID | 否 |
@@ -554,7 +556,7 @@ yunxiao projex workitems create --space-id <PROJECT_ID> --type-id <TYPE_ID> --su
 | `--description-file` | 描述文件路径（从文件读取） | 否 |
 | `--description-format` | 描述格式：text（富文本）或 markdown（默认 markdown） | 否 |
 | `--wait-timeout` | 等待稳定详情的秒数，默认 15；`0` 返回原始创建响应 | 否 |
-| `--field` | 动态字段，格式 `fieldId=value`，可多次使用 | 否 |
+| `--field` | 动态字段，格式 `fieldId=value`，可多次使用。CLI 拒绝 `--field workitemType=...`，创建类型用 `--type-id` | 否 |
 
 ### 动态字段值格式规则
 
@@ -638,7 +640,7 @@ yunxiao projex workitems create --space-id proj-xxxxxxxx --type-id type-xxxxxxxx
 ### 基本用法
 
 ```bash
-yunxiao projex workitems update --space-id <PROJECT_ID> --workitem-id <WORKITEM_ID> --org-id <ORG_ID>
+yunxiao projex workitems update --space-id <PROJECT_ID> --workitem-id <WORKITEM_ID> --subject <SUBJECT> --org-id <ORG_ID>
 ```
 
 ### 参数
@@ -656,12 +658,12 @@ yunxiao projex workitems update --space-id <PROJECT_ID> --workitem-id <WORKITEM_
 | `--labels` | 新标签 ID 或精确名称列表（逗号分隔）；替换工作项的标签集合 | 否 |
 | `--description` | 新描述内容（直接输入） | 否 |
 | `--description-file` | 新描述文件路径 | 否 |
-| `--description-format` | 新描述格式：text 或 markdown | 否 |
+| `--description-format` | 新描述格式，text 或 markdown（默认）。提供新描述时生效 | 否 |
 | `--field` | 动态字段，格式 `fieldId=value`，可多次使用。标签用 `--labels`；改类型用 `workitems convert`，`--field workitemType` 会被拒绝 | 否 |
 
 ### 限制
 
-- 至少带一个修改项，否则报错 `Nothing to update`。
+- 至少带一个修改项，否则报错 `Nothing to update`，退出码为 1。仅传当前类型的 `--type-id` 或单独传 `--description-format` 也会触发此错误。
 - 不能修改工作项类型。`--type-id` 只用于指定当前类型，传入其他类型会报错 `update cannot change the type of work item`：同类别转换用 `workitems convert`，跨类别转换去云效网页端。
 - 不要用 `--field workitemType=...` 绕过，CLI 会直接拒绝：这个 key 不在字段配置里，API 接收后不校验，传错值会让工作项无法再更新。
 
@@ -707,12 +709,12 @@ yunxiao projex workitems update --space-id proj-xxxxxxxx --workitem-id wi-xxxxxx
 
 ## 转换工作项类型
 
-把工作项改成同一类别下的另一个类型，例如产品类需求转技术类需求。工作项原地保留：序列号、父项、状态和字段值都不变。
+把工作项改成同一类别下的另一个类型，例如产品类需求转技术类需求。
 
 ### 基本用法
 
 ```bash
-yunxiao projex workitems convert --space-id <PROJECT_ID> --workitem-id <WORKITEM_ID> --type-id <TYPE_ID> --org-id <ORG_ID>
+yunxiao projex workitems convert --space-id <PROJECT_ID> --workitem-id <WORKITEM_ID> --type-id <TYPE_ID> --org-id <ORG_ID> --output json
 ```
 
 ### 参数
@@ -721,20 +723,33 @@ yunxiao projex workitems convert --space-id <PROJECT_ID> --workitem-id <WORKITEM
 |------|------|------|
 | `--org-id` | 组织 ID | 是 |
 | `--space-id` | 项目 ID | 是 |
-| `--workitem-id` | 工作项 ID | 是 |
+| `--workitem-id` | 工作项内部 ID，可用 `workitems get -n <SERIAL_NUMBER> --output json` 查询返回的 `id` | 是 |
 | `--type-id` | 目标类型 ID，必须是同一类别下已启用的类型 | 是 |
 
 ### 规则
 
-只支持同类别转换，例如需求类别下的几个需求类型之间互转。下面几种情况直接报错，不发送请求：
+CLI 先查询工作项详情、项目类型列表、目标工作流和字段配置，校验通过后才发送类型更新请求。校验失败时退出码为 1，错误写入 stderr。
 
-- 目标类型属于其他类别（例如需求转任务）：云效 OpenAPI 没有可用的跨类别转换接口，去网页端操作。
-- 目标类型没有在这个项目里启用。
-- 工作项当前状态不在目标类型的工作流里：先把工作项流转到目标类型也有的状态，报错信息会列出可用状态。
-- 目标类型有必填字段（没有默认值）而工作项还没有值。
-- 目标类型就是当前类型。
+以下情况会拒绝转换。
 
-转换后会回读工作项，确认类型已变、序列号和父项没变，不一致时报错。
+- 工作项详情缺少 `workitemType.id` 或 `categoryId`，提示到网页端修复。
+- 工作项详情返回的 `space.id` 与 `--space-id` 不一致。
+- 目标类型就是当前类型，报错 `already has type`。
+- 目标类型 ID 未在组织类型列表中找到，报错 `Unknown work-item type ID`。
+- 目标类型属于其他类别（例如需求转任务），提示到网页端转换。
+- 目标类型属于同一类别，但没有在这个项目里启用。
+- 工作项详情提供 `status.id`，且目标工作流返回非空状态列表时，当前状态必须在列表中。状态不匹配时，错误会列出可用状态，先按工作流规则流转到其中一个状态再转换。
+- 目标类型标记为必填、且 `defaultValue` 缺失或为 `null` 的字段，工作项必须已经有值。CLI 按 `fieldIdentifier` 检查详情顶层字段及 `customFieldValues`，缺值时列出字段名称、标识、ID 和格式。
+
+状态校验会在详情缺少 `status.id` 或目标工作流的状态列表为空时跳过。有默认值的必填字段跳过缺值校验。目标字段配置复用 1 小时缓存，项目管理员调整配置后可按缓存清理说明刷新。[字段配置缓存](#字段配置缓存)
+
+### 写入、回读与输出
+
+转换请求通过 `PUT /oapi/v1/projex/organizations/{org_id}/workitems/{workitem_id}` 写入 `{"workitemType":"<TARGET_TYPE_ID>"}`。
+
+写入成功后立即回读工作项一次，核对 `workitemType.id` 是否为目标类型，并将 `categoryId`、`serialNumber`、`parentId` 与转换前详情比较。全部匹配后按 `--output` 格式输出这次回读的完整详情，退出码为 0。Agent 调用时使用 `--output json`。
+
+回读失败或核对结果不匹配时，命令以退出码 1 结束，此时类型更新可能已经生效。当前实现按一次写入、一次回读执行，重试前先查询工作项详情，并到网页端检查实际类型、类别、序列号和父项。
 
 ### 示例
 
@@ -745,9 +760,13 @@ yunxiao projex workitems get --space-id proj-xxxxxxxx --workitem-id wi-xxxxxxxx 
 # 2. 列出同一类别下已启用的类型（类别取上一步的 categoryId）
 yunxiao projex workitems types --space-id proj-xxxxxxxx --category Req --org-id org-xxxxxxxx --output json
 
-# 3. 转换
+# 3. 查看目标类型的工作流和必填字段
+yunxiao projex workitems flow --space-id proj-xxxxxxxx --type-id type-xxxxxxxx --org-id org-xxxxxxxx --output json
+yunxiao projex workitems fields --space-id proj-xxxxxxxx --type-id type-xxxxxxxx --org-id org-xxxxxxxx --output json
+
+# 4. 转换并输出回读详情
 yunxiao projex workitems convert --space-id proj-xxxxxxxx --workitem-id wi-xxxxxxxx \
-  --type-id type-xxxxxxxx --org-id org-xxxxxxxx
+  --type-id type-xxxxxxxx --org-id org-xxxxxxxx --output json
 ```
 
 ---
@@ -766,8 +785,10 @@ yunxiao projex workitems types --space-id <PROJECT_ID> --org-id <ORG_ID> --outpu
 |------|------|------|
 | `--org-id` | 组织 ID | 是 |
 | `--space-id` | 项目 ID | 是 |
-| `--category` | 过滤类别 | 否 |
-| `--keyword` | 名称关键词过滤 | 否 |
+| `--category` | 传入类别（如 Req、Task、Bug）时查询项目内该类别已启用的类型。省略时查询组织级类型列表 | 否 |
+| `--keyword` | 名称关键词，本地过滤，不区分大小写 | 否 |
+
+创建工作项或选择转换目标时，传入工作项所属的 `--category`，以获取项目内可用的类型。
 
 ### 示例
 
@@ -775,7 +796,7 @@ yunxiao projex workitems types --space-id <PROJECT_ID> --org-id <ORG_ID> --outpu
 # 列出所有工作项类型（使用组织级 API）
 yunxiao projex workitems types --space-id proj-xxxxxxxx --org-id org-xxxxxxxx --output json
 
-# 按类别过滤
+# 列出项目内需求类别已启用的类型
 yunxiao projex workitems types --space-id proj-xxxxxxxx --category Req --org-id org-xxxxxxxx --output json
 
 # 按名称关键词过滤（本地过滤，不区分大小写）
@@ -1629,7 +1650,7 @@ yunxiao projex workitems create --space-id proj-xxx --type-id <TYPE_ID> --subjec
 **解决方案**: 同类别转换用 `workitems convert`；跨类别转换（例如需求转任务）到云效网页端操作：
 
 ```bash
-yunxiao projex workitems convert --space-id proj-xxx --workitem-id <WORKITEM_ID> --type-id <TARGET_TYPE_ID> --org-id org-xxx
+yunxiao projex workitems convert --space-id proj-xxx --workitem-id <WORKITEM_ID> --type-id <TARGET_TYPE_ID> --org-id org-xxx --output json
 ```
 
 ### "convert only switches between types of the same category"
@@ -1644,6 +1665,10 @@ yunxiao projex workitems convert --space-id proj-xxx --workitem-id <WORKITEM_ID>
 
 **解决方案**: 用 `workitems types --space-id <PROJECT_ID> --category <CATEGORY>` 查看已启用的类型，或者先在项目设置里启用目标类型。
 
+### "Unknown work-item type ID"
+
+目标类型 ID 未在组织类型列表中找到。用 `workitems types --space-id <PROJECT_ID> --category <CATEGORY> --output json` 重新查询项目内已启用的类型，并传入返回的 `id`。
+
 ### "Move it to one of these statuses first"
 
 **原因**: 工作项当前状态不在目标类型的工作流里。转换不会改状态，直接转换会让工作项停在工作流之外。
@@ -1651,11 +1676,19 @@ yunxiao projex workitems convert --space-id proj-xxx --workitem-id <WORKITEM_ID>
 **解决方案**: 先把工作项流转到报错信息列出的状态之一，再转换：
 
 ```bash
-yunxiao projex workitems update --space-id proj-xxx --workitem-id <WORKITEM_ID> --status <STATUS_ID> --org-id org-xxx
-yunxiao projex workitems convert --space-id proj-xxx --workitem-id <WORKITEM_ID> --type-id <TARGET_TYPE_ID> --org-id org-xxx
+yunxiao projex workitems update --space-id proj-xxx --workitem-id <WORKITEM_ID> --status <STATUS_ID> --org-id org-xxx --output json
+yunxiao projex workitems convert --space-id proj-xxx --workitem-id <WORKITEM_ID> --type-id <TARGET_TYPE_ID> --org-id org-xxx --output json
 ```
 
 状态流转受工作流规则限制，走不通时到网页端转换。
+
+### "requires fields that work item"
+
+目标类型有必填字段缺值，错误会列出字段名称、`fieldIdentifier`、ID 和格式。先用 `workitems fields --space-id <PROJECT_ID> --type-id <TARGET_TYPE_ID> --output json` 查看配置，通过 `workitems update` 的专用参数或 `--field` 补齐字段后再转换。字段受只读或工作流规则限制时，到网页端操作。
+
+### "was not converted as requested"
+
+类型更新请求成功后的回读结果未通过核对。按报错中列出的实际值与期望值检查工作项，重试前先查询详情并到网页端核实。[写入、回读与输出](#写入回读与输出)
 
 ### "Nothing to update"
 
@@ -1678,7 +1711,7 @@ yunxiao auth set --token pt_xxxxxxxx
 
 ### 字段配置缓存
 
-CLI 会缓存工作项类型字段配置（1 小时）和项目空间标签目录（5 分钟），避免重复请求。标签校验错误会立即使对应标签目录缓存失效并重新读取一次。
+CLI 会缓存工作项类型字段配置（1 小时）和项目空间标签目录（5 分钟），避免重复请求。转换时的目标必填字段校验使用同一份字段配置缓存。标签校验错误会立即使对应标签目录缓存失效并重新读取一次。
 
 **缓存清理**:
 ```bash

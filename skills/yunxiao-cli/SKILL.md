@@ -187,7 +187,7 @@ type_id            [workitems get] (支持 --workitem-id 或 -n 业务编号)
 |--------|---------|
 | `project_id` (space_id) | `yunxiao projex projects search --keyword <kw>` |
 | `workitem_id` | `yunxiao projex workitems search --space-id <SPACE_ID>` |
-| `type_id` | `yunxiao projex workitems types --space-id <SPACE_ID>` |
+| `type_id` | `yunxiao projex workitems types --space-id <SPACE_ID> --category <CATEGORY>`（项目内已启用的类型） |
 | `sprint_id` | `yunxiao projex sprints list --space-id <SPACE_ID>` |
 | `version_id` | `yunxiao projex versions list --space-id <SPACE_ID>` |
 | `label_id` | `yunxiao projex workitems create/update --labels <ID_OR_NAME>`（CLI 内部解析） |
@@ -215,14 +215,15 @@ Agent 必须仔细区分，避免参数传递错误。
 
 ### 6. 创建/更新前先查询
 
-- 创建工作项前：先 `workitems types` 获取 type_id
+- 创建工作项前，用 `workitems types --space-id <SPACE_ID> --category <CATEGORY>` 获取项目内已启用的 type_id
 - 更新状态前：优先读共享配置的状态字典；无字典或 ID 失效时，先 `workitems flow` 获取可用 status_id（注意传 ID，不传中文显示名）
 - 设置字段前：先 `workitems fields --space-id` 获取 fieldIdentifier、格式类型和必填字段
 - 标签直接使用 `--labels` 传 ID 或精确名称；不要使用 `--field labels=...`
 - 修改工作项类型用 `workitems convert`，只支持同类别（例如产品类需求转技术类需求）。跨类别转换（例如需求转任务）CLI 不支持，到云效网页端操作
-- `workitems convert` 前：先 `workitems get` 看当前类别和状态，再用 `workitems types --category <类别>` 取同类别已启用的 type_id；工作项状态要在目标类型的工作流里，否则先流转
-- `workitems update` 不修改类型：`--type-id` 只传当前类型，传入其他类型会报错。不要使用 `--field workitemType=...`（CLI 会拒绝）
-- `workitems update` 至少带一个修改项（如 `--subject`、`--status`、`--field`），否则报错 `Nothing to update`
+- `workitems convert` 前，先 `workitems get` 查看当前类别、类型和状态，再用 `workitems types --space-id <SPACE_ID> --category <CATEGORY>` 获取同类别已启用的目标 type_id，并查询目标类型的 `flow` 和 `fields`。转换成功后输出回读详情。状态检查条件、必填字段检查和写入后报错的处理见命令手册。[转换工作项类型](./commands/projex.md#转换工作项类型)
+- `workitems update --type-id` 传入时，CLI 会先读取当前类型进行比对，传入其他类型会报错并提示使用 `convert`
+- `workitems create` 和 `update` 都会拒绝 `--field workitemType=...`，创建时用 `--type-id`，已有工作项的类型转换用 `convert`
+- `workitems update` 至少带一个修改项（如 `--subject`、`--status`、`--field`），否则报错 `Nothing to update`。仅传当前类型的 `--type-id` 或单独传 `--description-format` 也会触发此错误
 - `workitems create` 默认返回 CLI 自动轮询后的稳定详情；仅在需要原始响应时使用 `--wait-timeout 0`
 
 ---
@@ -367,7 +368,7 @@ yunxiao projex workitems types --space-id proj-xxx --category Req --org-id org-x
 yunxiao projex workitems get --space-id proj-xxx --workitem-id <WORKITEM_ID> --org-id org-xxx --output json
 
 # 同类别转换
-yunxiao projex workitems convert --space-id proj-xxx --workitem-id <WORKITEM_ID> --type-id <TARGET_TYPE_ID> --org-id org-xxx
+yunxiao projex workitems convert --space-id proj-xxx --workitem-id <WORKITEM_ID> --type-id <TARGET_TYPE_ID> --org-id org-xxx --output json
 ```
 
 ### "convert only switches between types of the same category" / "Move it to one of these statuses first"
